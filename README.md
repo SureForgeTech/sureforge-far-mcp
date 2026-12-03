@@ -158,10 +158,11 @@ These are properties of the official sources, not TODOs to work around:
 9. **FAR Case numbers are not a first-class Federal Register field.** They are parsed from
    `docket_ids`; `conditions[docket_id]` is a loose substring and is deliberately not used as a
    filter (it returns unrelated filings).
-10. **46 of 2,741 version spans have no source text.** eCFR's versions feed lists an identifier
-    for a date on which its `full` endpoint serves no content — `52.224-3` is listed from
-    2017-01-01 but does not appear in Part 52 at that date. `get_clause` **refuses** these with
-    an explanatory error rather than returning an empty string, because "the clause was empty"
+10. **46 of 2,741 version spans have no usable source text.** eCFR's versions feed lists an
+    identifier for a date on which its `full` endpoint returns only a placeholder — for
+    `52.224-3` at 2017-01-01 the section is present but its body is just a cross-reference to
+    a later amendment, with no operative text. `get_clause` **refuses** these with an
+    explanatory error rather than returning an empty string, because "the clause was empty"
     is a false statement an agent would repeat. Counted as `spans_without_source_text` in
     `source_freshness()`.
 11. **Point-in-time fetches use `issue_date`, not the amendment date.** eCFR's `full` endpoint

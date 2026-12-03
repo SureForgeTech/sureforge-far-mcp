@@ -60,12 +60,22 @@ PHASES = (
     "finalize",
 )
 
-# `freshness` must run on every invocation. It is the one cheap probe (a single
-# request to titles.json) that tells the rest of the plan whether the source
-# moved. Keying it on its own stored marker -- as an earlier version did -- made
-# it skip itself forever, which in turn froze every downstream phase: the daily
-# refresh silently did nothing.
-ALWAYS_RUN = frozenset({"freshness"})
+# These phases must run on every invocation, because each one performs its own
+# cheap source probe INSIDE the phase and decides there whether to do the
+# expensive work. Skipping them here -- as an earlier version did, by keying
+# `_already_done` on a marker the phase itself writes -- made the in-phase
+# probes unreachable dead code and the daily refresh a no-op for 4 of 9 phases:
+# a new FAR rule published tomorrow would never enter the store.
+#
+#   freshness         -> one request to titles.json (the eCFR coverage probe)
+#   matrix            -> hashes the baseline Smart Matrix page
+#   rfo               -> hashes the RFO deviation guide
+#   deviations        -> SELECTs only rows still missing extracted text
+#   federal_register  -> reads the newest publication date
+#
+# The marker-keyed phases (versions, clauses, historical_text, finalize) still
+# short-circuit via _already_done: they re-run when the eCFR marker advances.
+ALWAYS_RUN = frozenset({"freshness", "matrix", "rfo", "deviations", "federal_register"})
 
 
 class Runner:
@@ -641,6 +651,11 @@ class Runner:
 
         extracted = 0
         failed = 0
+        if not rows:
+            # Nothing pending: report as skipped so a no-op refresh reads as one
+            # rather than as work performed.
+            return {"skipped": True, "reason": "no deviation PDFs awaiting extraction",
+                    "attempted": 0, "extracted": 0, "failed": 0}
         for row in rows:
             try:
                 result = deviations_mod.fetch_deviation(

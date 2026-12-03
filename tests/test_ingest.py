@@ -108,6 +108,39 @@ def test_freshness_phase_never_skips(tmp_path) -> None:
     assert runner._already_done("freshness") is False
 
 
+def test_every_probe_phase_reaches_its_in_phase_probe(tmp_path) -> None:
+    """Phases that probe the source inside the phase must never be gated out.
+
+    These phases write their own probe marker (matrix_probe, rfo_guide_probe,
+    fr_newest_probe). If `_already_done` gates them on that marker, the gate
+    fires before the phase function runs and the probe becomes dead code --
+    which is exactly how the refresh froze for four phases in the first review.
+    """
+    runner = Runner(str(tmp_path / "probe2.db"), force=False, pause=0.0)
+    for phase in ("freshness", "matrix", "rfo", "deviations", "federal_register"):
+        assert phase in ALWAYS_RUN, f"{phase} must run so its source probe executes"
+        assert runner._already_done(phase) is False, f"{phase} is gated out before probing"
+
+    # ...while the eCFR-marker-keyed phases still short-circuit.
+    for phase in ("versions", "clauses", "historical_text", "finalize"):
+        assert phase not in ALWAYS_RUN, f"{phase} should stay marker-keyed"
+        assert runner._already_done(phase) is False, "no recorded run yet, so not done"
+
+
+def test_probe_phase_is_not_gated_even_with_a_matching_recorded_key(tmp_path) -> None:
+    """Even after a successful run, a probe phase must re-enter its phase."""
+    from far_mcp.provenance import utcnow
+
+    runner = Runner(str(tmp_path / "probe3.db"), force=False, pause=0.0)
+    key = runner._freshness_key("matrix")
+    runner._record("matrix", "ok", utcnow(), {"freshness_key": key, "skipped": False, "rows_written": 1})
+
+    # A marker-keyed phase with this key would now be considered done...
+    assert runner._already_done("matrix") is False, (
+        "matrix must re-enter its phase to hash the source, regardless of a recorded key"
+    )
+
+
 def test_marker_keyed_phases_skip_only_when_the_marker_is_recorded(tmp_path) -> None:
     runner = Runner(str(tmp_path / "keys.db"), force=False, pause=0.0)
     # Nothing recorded yet -> must not claim to be done.

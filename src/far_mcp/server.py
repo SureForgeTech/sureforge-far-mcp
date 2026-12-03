@@ -74,14 +74,20 @@ def _regulation(value: str | None, default: str = "FAR") -> str:
 def _finish(payload: dict[str, Any]) -> dict[str, Any]:
     """Final gate: refuse to return anything without provenance.
 
-    The envelope must be sourced, AND every entry of a flat ``results`` list
+    The envelope must be sourced, AND every entry of EVERY flat list of records
     must carry its own source -- a list of hits can span different effective
     dates, so inheriting the envelope's date would misdate individual rows.
+    Checking only the literal ``results`` key would miss whats_new's
+    federal_register_rules / ecfr_clause_amendments / rfo_part_updates lists.
     """
     require_source(payload)
-    results = payload.get("results")
-    if isinstance(results, list) and all(isinstance(r, dict) for r in results) and results:
-        require_sources_for(results)
+    for value in payload.values():
+        if (
+            isinstance(value, list)
+            and value
+            and all(isinstance(item, dict) for item in value)
+        ):
+            require_sources_for(value)
     return payload
 
 

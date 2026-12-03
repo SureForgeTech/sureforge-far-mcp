@@ -591,7 +591,9 @@ class Store:
         if not rows:
             # Distinguish "unknown contract type" from "nothing applies".
             # Returning an empty, fully-sourced result for a typo would look
-            # exactly like a real answer.
+            # exactly like a real answer. This must also fire when the matrix
+            # has never been ingested, or a store without matrix data would
+            # silently return count: 0 for any input.
             import json as _json
 
             known: list[str] = []
@@ -606,6 +608,11 @@ class Store:
                     f"unknown contract_type {contract_type!r}; the Smart Matrix publishes "
                     f"these labels: {', '.join(known)}"
                 )
+            raise ValueError(
+                f"no Smart Matrix data matches contract_type {contract_type!r} and this store "
+                "has no recorded matrix filter labels; run `python -m far_mcp.ingest.runner "
+                "--phase matrix` before relying on this result"
+            )
 
         retrieved = utcnow()
         applicability_note = {
@@ -692,6 +699,30 @@ class Store:
 
         a = self.get_clause(clause_id, regulation=regulation, as_of_date=frm, include_deviations=True)
         b = self.get_clause(clause_id, regulation=regulation, as_of_date=to, include_deviations=True)
+
+        # get_clause(..., include_deviations=True) deliberately tolerates a
+        # missing span so deviations can still be returned. That makes it return
+        # text=None for a date before the clause's first version, and diffing
+        # None against real text fabricates line changes while stamping the
+        # from-block with a date the clause was not in force. Refuse instead.
+        missing = []
+        if not (a.get("text") or "").strip():
+            missing.append(f"{regulation} {clause_id} was not in force on {frm}")
+        if not (b.get("text") or "").strip():
+            missing.append(f"{regulation} {clause_id} was not in force on {to}")
+        if missing:
+            first = self.conn.execute(
+                """
+                SELECT MIN(effective_from) AS d FROM version
+                WHERE regulation = ? AND clause_id = ? AND source = 'ecfr'
+                """,
+                (regulation, clause_id),
+            ).fetchone()["d"]
+            raise ValueError(
+                "; ".join(missing)
+                + (f". The clause's earliest recorded version is {first}." if first else ".")
+                + " Diffing an absent text would fabricate changes, so this is refused."
+            )
 
         text_a = a.get("text") or ""
         text_b = b.get("text") or ""
@@ -888,7 +919,11 @@ class Store:
         }
 
         last_ingest = self.meta("last_ingest_at")
-        fr_capped = self.meta("fr_query_capped") == "1"
+        # None means "unknown": the marker only exists once an ingest has run
+        # under code that writes it. Reporting absent-as-False would claim the
+        # set is complete when we simply do not know.
+        raw_capped = self.meta("fr_query_capped")
+        fr_capped = True if raw_capped == "1" else (False if raw_capped == "0" else None)
         return {
             "since_date": since,
             "counts": {
@@ -902,8 +937,13 @@ class Store:
                 "The Federal Register pull hit its page limit; the store holds the most "
                 "recent documents only, not every document since since_date."
             )
-            if fr_capped
-            else None,
+            if fr_capped is True
+            else (
+                "Not recorded: this store has not been ingested by a build that tracks "
+                "the Federal Register page limit."
+                if fr_capped is None
+                else None
+            ),
             "federal_register_rules": rule_items,
             "ecfr_clause_amendments": amended_items,
             "rfo_part_updates": rfo_items,

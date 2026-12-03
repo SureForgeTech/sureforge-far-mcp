@@ -55,6 +55,27 @@ def test_diff_does_not_fabricate_from_empty_sides() -> None:
         assert result["to"]["text"], "to-side empty while claiming a diff"
 
 
+def test_diff_refuses_a_date_before_the_clauses_first_span() -> None:
+    """Diffing a date the clause was not in force must raise, not fabricate.
+
+    `diff` calls get_clause with include_deviations=True, which tolerates a
+    missing span so deviations can still be returned. That returns text=None,
+    and coercing None to "" and diffing it produces fabricated line changes
+    while stamping the from-block with a date the clause was not in force.
+    """
+    from far_mcp import server as srv
+
+    with pytest.raises(ValueError, match="was not in force"):
+        srv.diff("52.204-26", "2010-01-01", "2021-06-01")
+
+
+def test_diff_reports_the_earliest_recorded_version_when_refusing() -> None:
+    from far_mcp import server as srv
+
+    with pytest.raises(ValueError, match="earliest recorded version"):
+        srv.diff("52.204-26", "2010-01-01", "2021-06-01")
+
+
 def test_search_as_of_stamps_the_span_date_not_the_requested_date() -> None:
     from far_mcp import server as srv
 
