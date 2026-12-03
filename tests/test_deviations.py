@@ -182,3 +182,170 @@ def test_unchanged_pdf_url_keeps_attempt_bookkeeping(tmp_path) -> None:
 
     attempted, attempts = _state(runner)
     assert (attempted, attempts) == (1, 2), "an unchanged URL must not be re-fetched"
+
+
+def test_changed_pdf_url_clears_stale_extracted_text(tmp_path) -> None:
+    """A new URL is a NEW document: the old text must not survive under it.
+
+    Otherwise the store serves the previous document's text with
+    ``source.url`` pointing at the new PDF -- a permanent misattribution that
+    survives even if the new URL then 404s.
+    """
+    runner = _runner(tmp_path)
+    _insert_pending(runner, url="https://x/old.pdf")
+    runner.conn.execute(
+        "UPDATE agency_deviation SET extracted_text = 'OLD DOC TEXT', extraction_attempted = 1 "
+        "WHERE regulation='FAR' AND agency='Example Agency'"
+    )
+    runner.conn.commit()
+
+    runner._record_agency_deviation(
+        agency="Example Agency", agency_code="EX", part="9", pdf_url="https://x/new.pdf"
+    )
+    runner.conn.commit()
+
+    row = runner.conn.execute(
+        "SELECT pdf_url, extracted_text, extraction_attempted FROM agency_deviation "
+        "WHERE regulation='FAR' AND agency='Example Agency'"
+    ).fetchone()
+    assert row["pdf_url"] == "https://x/new.pdf"
+    assert row["extracted_text"] is None, "stale text must not be cited under the new URL"
+    assert row["extraction_attempted"] == 0
+
+
+def test_force_recovers_rows_that_exhausted_their_retries(tmp_path) -> None:
+    """--force must be a real recovery lever, not a no-op.
+
+    Rows at the attempt limit are excluded by the pending predicate, so without
+    this an operator had no in-product way back after a rate-limit storm healed.
+    """
+    from far_mcp.http import FetchError
+
+    runner = _runner(tmp_path)
+    _insert_pending(runner, agency="Gave Up With No Text")
+    _insert_pending(runner, agency="Gave Up But Has Text", url="https://x/q.pdf")
+    runner.conn.execute(
+        "UPDATE agency_deviation SET extraction_attempted = 1, extraction_attempts = 3 "
+        "WHERE agency = 'Gave Up With No Text'"
+    )
+    runner.conn.execute(
+        "UPDATE agency_deviation SET extraction_attempted = 1, extraction_attempts = 3, "
+        "extracted_text = 'real text' WHERE agency = 'Gave Up But Has Text'"
+    )
+    runner.conn.commit()
+
+    # Recovery re-opens the row, so the phase immediately retries it. A
+    # transient failure here proves the counter was reset: 3 -> 0 -> 1, not 4.
+    client = _StubClient(FetchError("... -> HTTP 503", status_code=503))
+    runner.force = True
+    result = runner.phase_deviations(client=client)
+    runner.force = False
+
+    assert result["recovered_by_force"] == 1, "only the textless row should be re-opened"
+    rows = {
+        r["agency"]: (r["extraction_attempted"], r["extraction_attempts"])
+        for r in runner.conn.execute(
+            "SELECT agency, extraction_attempted, extraction_attempts FROM agency_deviation"
+        )
+    }
+    assert rows["Gave Up With No Text"] == (0, 1), (
+        "counter must have been reset by --force (3 -> 0) and then incremented once"
+    )
+    assert rows["Gave Up But Has Text"] == (1, 3), "a row holding text must stay put"
+
+
+# ----------------------------------------------------------------------
+# Exception ROUTING through phase_deviations -- locks the round-5 P1 fix.
+# Exercising _record_transient_failure directly would stay green even if a
+# refactor swapped it back for _mark_attempted at the call site.
+# ----------------------------------------------------------------------
+class _StubClient:
+    """Stands in for SourceClient; only get_bytes is used."""
+
+    def __init__(self, outcome) -> None:
+        self._outcome = outcome
+        self.calls = 0
+
+    def get_bytes(self, url: str) -> bytes:
+        self.calls += 1
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+
+def _pending_row(runner: Runner, agency: str = "Routed") -> None:
+    runner.conn.execute(
+        """
+        INSERT INTO agency_deviation (agency, agency_code, part, regulation, pdf_url,
+                                      extracted_text, extraction_attempted, extraction_attempts,
+                                      retrieved_at)
+        VALUES (?, ?, '9', 'FAR', 'https://x/r.pdf', NULL, 0, 0, ?)
+        """,
+        (agency, "RO", utcnow()),
+    )
+    runner.conn.commit()
+
+
+def test_html_200_routes_to_transient_and_stays_pending(tmp_path) -> None:
+    """The P1 regression lock: an HTML interstitial must NOT mark the row."""
+    runner = _runner(tmp_path)
+    _pending_row(runner)
+    client = _StubClient(b"<html>under maintenance</html>")
+
+    result = runner.phase_deviations(client=client)
+
+    assert result["failed_transient"] == 1
+    assert result["failed_unparseable"] == 0, "NonPdfPayload must not land in the parse bucket"
+    attempted, attempts = _state(runner, agency="Routed")
+    assert attempted == 0, "a transient soft-200 must not abandon the row"
+    assert attempts == 1
+
+
+def test_dead_link_routes_to_permanent(tmp_path) -> None:
+    from far_mcp.http import FetchError
+
+    runner = _runner(tmp_path)
+    _pending_row(runner, agency="Dead Link")
+    client = _StubClient(FetchError("https://x/r.pdf -> HTTP 404", status_code=404))
+
+    result = runner.phase_deviations(client=client)
+
+    assert result["failed_permanent_4xx"] == 1
+    attempted, _ = _state(runner, agency="Dead Link")
+    assert attempted == 1, "a dead link may be abandoned immediately"
+
+
+def test_rate_limit_routes_to_transient(tmp_path) -> None:
+    from far_mcp.http import FetchError
+
+    runner = _runner(tmp_path)
+    _pending_row(runner, agency="Rate Limited")
+    client = _StubClient(FetchError("... -> HTTP 429", status_code=429))
+
+    result = runner.phase_deviations(client=client)
+
+    assert result["failed_transient"] == 1, "429 must never be treated as a dead link"
+    attempted, _ = _state(runner, agency="Rate Limited")
+    assert attempted == 0
+
+
+def test_valid_pdf_routes_to_extracted(tmp_path) -> None:
+    import io
+
+    from pypdf import PdfWriter
+
+    buf = io.BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.write(buf)
+
+    runner = _runner(tmp_path)
+    _pending_row(runner, agency="Good Pdf")
+    client = _StubClient(buf.getvalue())
+
+    result = runner.phase_deviations(client=client)
+
+    assert result["extracted"] + result["no_text"] == 1
+    attempted, _ = _state(runner, agency="Good Pdf")
+    assert attempted == 1, "a completed extraction must not be retried"
+    assert result["failed"] == 0

@@ -647,6 +647,32 @@ class Runner:
             """
         ).fetchall()
 
+        # Recovery lever: rows that exhausted their bounded retries are excluded
+        # by the predicate above, so without this an operator had no in-product
+        # way back after a rate-limit storm or a CDN outage healed. --force
+        # re-opens only rows that gave up WITHOUT obtaining text; rows holding
+        # real extracted text stay put.
+        recovered = 0
+        if self.force:
+            recovered = self.conn.execute(
+                """
+                UPDATE agency_deviation
+                SET extraction_attempted = 0, extraction_attempts = 0, retrieved_at = ?
+                WHERE extraction_attempted = 1
+                  AND (extracted_text IS NULL OR extracted_text = '')
+                """,
+                (utcnow(),),
+            ).rowcount
+            self.conn.commit()
+            if recovered:
+                rows = self.conn.execute(
+                    """
+                    SELECT regulation, agency, agency_code, part, pdf_url FROM agency_deviation
+                    WHERE extraction_attempted = 0
+                    ORDER BY part, agency
+                    """
+                ).fetchall()
+
         extracted = 0
         no_text = 0
         failed_permanent = 0
@@ -667,6 +693,7 @@ class Runner:
                 "failed_permanent_4xx": 0,
                 "failed_transient": 0,
                 "failed_unparseable": 0,
+                "recovered_by_force": recovered,
             }
 
         for row in rows:
@@ -729,6 +756,7 @@ class Runner:
             "failed_permanent_4xx": failed_permanent,
             "failed_transient": failed_transient,
             "failed_unparseable": failed_unparseable,
+            "recovered_by_force": recovered,
         }
 
     def _record_agency_deviation(
@@ -736,18 +764,23 @@ class Runner:
     ) -> None:
         """Upsert an agency deviation filing.
 
-        A changed ``pdf_url`` is a NEW document, so the attempt bookkeeping is
-        reset. Without that, a row that 404'd at an old path would stay
-        ``extraction_attempted = 1`` forever and the agency's deviation at the
-        corrected URL would never be fetched.
+        A changed ``pdf_url`` is a NEW document, so the attempt bookkeeping AND
+        the previously extracted text are reset. Without that, a row that 404'd
+        at an old path would stay ``extraction_attempted = 1`` forever and the
+        agency's deviation at the corrected URL would never be fetched -- and
+        worse, the OLD document's text would keep being served under the NEW
+        url, permanently misattributed.
         """
         self.conn.execute(
             """
             INSERT INTO agency_deviation (agency, agency_code, part, regulation,
-                                          pdf_url, retrieved_at)
-            VALUES (?, ?, ?, 'FAR', ?, ?)
+                                          pdf_url, extracted_text, retrieved_at)
+            VALUES (?, ?, ?, 'FAR', ?, NULL, ?)
             ON CONFLICT(regulation, agency, part) DO UPDATE SET
                 pdf_url = excluded.pdf_url,
+                extracted_text = CASE
+                    WHEN agency_deviation.pdf_url <> excluded.pdf_url THEN NULL
+                    ELSE agency_deviation.extracted_text END,
                 extraction_attempted = CASE
                     WHEN agency_deviation.pdf_url <> excluded.pdf_url THEN 0
                     ELSE agency_deviation.extraction_attempted END,
