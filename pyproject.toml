@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "far-mcp"
+version = "0.1.0"
+description = "MCP server for US federal acquisition regulations: dated, cited access to FAR and DFARS text with Revolutionary FAR Overhaul deviations."
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "SureForgeTech" }]
+requires-python = ">=3.12"
+keywords = ["far", "dfars", "mcp", "model-context-protocol", "acquisition", "regulations", "ecfr"]
+dependencies = [
+    "mcp>=2.0.0",
+    "httpx>=0.27.0",
+    "beautifulsoup4>=4.12.0",
+    "lxml>=5.0.0",
+    "pypdf>=5.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+far-mcp = "far_mcp.server:main"
+far-mcp-ingest = "far_mcp.ingest.runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "network: hits live government endpoints (opt-in via -m network)",
+]

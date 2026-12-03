@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local data store and downloaded source material
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+cache/
+.env
+.env.*
+!.env.example
