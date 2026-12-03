@@ -653,10 +653,12 @@ class Runner:
         no_text = 0
         failed_permanent = 0
         failed_transient = 0
+        failed_unparseable = 0
 
         if not rows:
             # Nothing pending: report as skipped so a no-op refresh reads as one
-            # rather than as work performed.
+            # rather than as work performed. Keys match the completed-run shape
+            # so consumers of ingest_run.detail never hit a KeyError.
             return {
                 "skipped": True,
                 "reason": "no deviation PDFs awaiting extraction",
@@ -664,6 +666,9 @@ class Runner:
                 "extracted": 0,
                 "no_text": 0,
                 "failed": 0,
+                "failed_permanent_4xx": 0,
+                "failed_transient": 0,
+                "failed_unparseable": 0,
             }
 
         for row in rows:
@@ -672,10 +677,10 @@ class Runner:
                     client, row["agency"], row["part"], row["pdf_url"]
                 )
             except FetchError as exc:
-                # A 4xx is a dead link: retrying every run forever buys nothing,
-                # so mark it attempted and report it. 5xx and transport errors
-                # stay pending for the next refresh.
-                if "HTTP 4" in str(exc):
+                # Branch on the status CODE, not the message: matching
+                # "HTTP 4" swept up 429 (rate-limited, retryable) and would
+                # permanently abandon those rows during a rate-limit storm.
+                if exc.is_permanent_client_error:
                     failed_permanent += 1
                     self.conn.execute(
                         """
@@ -688,7 +693,18 @@ class Runner:
                     failed_transient += 1
                 continue
             except Exception:
-                failed_transient += 1
+                # A 200 response that is not a parseable PDF (an HTML error
+                # page served with 200, an empty body) will not heal either:
+                # we already received the bytes. Mark attempted so it is not
+                # re-downloaded every refresh.
+                failed_unparseable += 1
+                self.conn.execute(
+                    """
+                    UPDATE agency_deviation SET extraction_attempted = 1, retrieved_at = ?
+                    WHERE regulation = 'FAR' AND agency = ? AND part = ?
+                    """,
+                    (utcnow(), row["agency"], row["part"]),
+                )
                 continue
 
             # Mark attempted unconditionally: an image-only PDF yields "" and
@@ -714,9 +730,10 @@ class Runner:
             "attempted": len(rows),
             "extracted": extracted,
             "no_text": no_text,
-            "failed": failed_permanent + failed_transient,
+            "failed": failed_permanent + failed_transient + failed_unparseable,
             "failed_permanent_4xx": failed_permanent,
             "failed_transient": failed_transient,
+            "failed_unparseable": failed_unparseable,
         }
 
     def phase_federal_register(self, client: SourceClient) -> dict[str, Any]:

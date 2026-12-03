@@ -24,7 +24,24 @@ BACKOFF_SECONDS = 2.0
 
 
 class FetchError(RuntimeError):
-    """Raised when a source cannot be fetched after retries."""
+    """Raised when a source cannot be fetched after retries.
+
+    ``status_code`` carries the HTTP status when one is known, so callers can
+    branch on the code instead of pattern-matching the message -- message
+    matching misclassified HTTP 429 (retryable, rate-limited) as a permanent
+    4xx dead link.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+    @property
+    def is_permanent_client_error(self) -> bool:
+        """A 4xx that will not heal on retry -- excluding 429 and 408."""
+        if self.status_code is None:
+            return False
+        return 400 <= self.status_code < 500 and self.status_code not in (408, 429)
 
 
 class SourceClient:
@@ -72,7 +89,12 @@ class SourceClient:
                 continue
 
             if response.status_code in RETRYABLE:
-                last = FetchError(f"{url} -> HTTP {response.status_code}")
+                # Carry the status: this value becomes `last`, and the
+                # exhausted-retry error below propagates it to the caller.
+                last = FetchError(
+                    f"{url} -> HTTP {response.status_code}",
+                    status_code=response.status_code,
+                )
                 # Honour Retry-After when the origin supplies it.
                 retry_after = response.headers.get("Retry-After")
                 delay = float(retry_after) if retry_after and retry_after.isdigit() else BACKOFF_SECONDS * (attempt + 1)
@@ -80,10 +102,21 @@ class SourceClient:
                 continue
 
             if response.status_code >= 400:
-                raise FetchError(f"{url} -> HTTP {response.status_code}: {response.text[:300]}")
+                raise FetchError(
+                    f"{url} -> HTTP {response.status_code}: {response.text[:300]}",
+                    status_code=response.status_code,
+                )
 
             if self._pause:
                 time.sleep(self._pause)
             return response
 
+        # Preserve the status of the last real HTTP response: after retries are
+        # exhausted the caller still needs to know whether this was a 404 or a
+        # 429 to decide between "dead link" and "try again next refresh".
+        if isinstance(last, FetchError):
+            raise FetchError(
+                f"{url} failed after {MAX_ATTEMPTS} attempts: {last}",
+                status_code=last.status_code,
+            )
         raise FetchError(f"{url} failed after {MAX_ATTEMPTS} attempts: {last}")
