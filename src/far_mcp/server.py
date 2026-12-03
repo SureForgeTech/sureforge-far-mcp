@@ -26,7 +26,7 @@ from mcp.server.mcpserver import MCPServer
 
 from . import __version__
 from .citations import clause_citation
-from .provenance import require_source
+from .provenance import require_source, require_sources_for
 from .schema import connect
 from .store import Store
 
@@ -57,6 +57,8 @@ def get_store() -> Store:
     if _store is None:
         DEFAULT_DB.parent.mkdir(parents=True, exist_ok=True)
         _store = Store(connect(str(DEFAULT_DB)))
+        # Fail on an empty store rather than fabricating freshness dates.
+        _store.assert_ingested()
     return _store
 
 
@@ -70,8 +72,16 @@ def _regulation(value: str | None, default: str = "FAR") -> str:
 
 
 def _finish(payload: dict[str, Any]) -> dict[str, Any]:
-    """Final gate: refuse to return anything without provenance."""
+    """Final gate: refuse to return anything without provenance.
+
+    The envelope must be sourced, AND every entry of a flat ``results`` list
+    must carry its own source -- a list of hits can span different effective
+    dates, so inheriting the envelope's date would misdate individual rows.
+    """
     require_source(payload)
+    results = payload.get("results")
+    if isinstance(results, list) and all(isinstance(r, dict) for r in results) and results:
+        require_sources_for(results)
     return payload
 
 

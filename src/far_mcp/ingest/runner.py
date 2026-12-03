@@ -17,6 +17,7 @@ the README's freshness section read from measured state rather than claims.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -51,12 +52,20 @@ PHASES = (
     "freshness",
     "versions",
     "clauses",
+    "historical_text",
     "matrix",
     "rfo",
     "deviations",
     "federal_register",
     "finalize",
 )
+
+# `freshness` must run on every invocation. It is the one cheap probe (a single
+# request to titles.json) that tells the rest of the plan whether the source
+# moved. Keying it on its own stored marker -- as an earlier version did -- made
+# it skip itself forever, which in turn froze every downstream phase: the daily
+# refresh silently did nothing.
+ALWAYS_RUN = frozenset({"freshness"})
 
 
 class Runner:
@@ -71,20 +80,22 @@ class Runner:
     # checkpointing
     # ------------------------------------------------------------------
     def _freshness_key(self, phase: str) -> str:
-        if phase in ("freshness", "versions", "clauses", "finalize"):
+        if phase in ("freshness", "versions", "clauses", "historical_text", "finalize"):
             return self.store.meta("ecfr_up_to_date_as_of") or "unknown"
         if phase == "matrix":
-            return self.store.meta("matrix_effective_date") or "unknown"
+            return self.store.meta("matrix_probe") or "unknown"
         if phase in ("rfo", "deviations"):
-            return self.store.meta("rfo_guide_retrieved_at") or "unknown"
+            return self.store.meta("rfo_guide_probe") or "unknown"
         if phase == "federal_register":
-            return self.store.meta("last_fr_run") or "unknown"
+            return self.store.meta("fr_newest_probe") or "unknown"
         return "unknown"
 
     def _already_done(self, phase: str) -> bool:
-        if self.force:
+        if self.force or phase in ALWAYS_RUN:
             return False
         key = self._freshness_key(phase)
+        if key == "unknown":
+            return False
         row = self.conn.execute(
             """
             SELECT detail FROM ingest_run
@@ -96,9 +107,13 @@ class Runner:
         if not row or not row["detail"]:
             return False
         try:
-            return json.loads(row["detail"]).get("freshness_key") == key and key != "unknown"
+            recorded = json.loads(row["detail"])
         except (json.JSONDecodeError, TypeError):
             return False
+        # A previously-skipped run does not count as having done the work.
+        if recorded.get("skipped"):
+            return False
+        return recorded.get("freshness_key") == key
 
     def _record(self, phase: str, status: str, started: str, detail: dict[str, Any]) -> None:
         self.conn.execute(
@@ -130,9 +145,14 @@ class Runner:
             raise
 
         detail = dict(detail)
+        skipped = bool(detail.get("skipped"))
+        # Probe phases decide for themselves after a cheap source read; a skip
+        # is a completed run, not a failure, so it is recorded as ok (carrying
+        # the probe) and simply reported as skipped.
         detail["freshness_key"] = self._freshness_key(phase)
+        detail["skipped"] = skipped
         self._record(phase, "ok", started, detail)
-        return {"phase": phase, "skipped": False, **detail}
+        return {"phase": phase, **detail}
 
     # ------------------------------------------------------------------
     # phases
@@ -203,12 +223,13 @@ class Runner:
                 self.conn.execute(
                     """
                     INSERT INTO version (regulation, clause_id, effective_from, effective_to,
-                                         source, agency, text, source_url, retrieved_at)
-                    VALUES (?, ?, ?, ?, 'ecfr', NULL, '', ?, ?)
+                                         source, agency, issue_date, text, source_url, retrieved_at)
+                    VALUES (?, ?, ?, ?, 'ecfr', '', ?, '', ?, ?)
                     ON CONFLICT(regulation, clause_id, effective_from, source, agency)
-                    DO UPDATE SET effective_to = excluded.effective_to
+                    DO UPDATE SET effective_to = excluded.effective_to,
+                                  issue_date = excluded.issue_date
                     """,
-                    (regulation, identifier, row.date, effective_to, url, utcnow()),
+                    (regulation, identifier, row.date, effective_to, row.issue_date or None, url, utcnow()),
                 )
                 count += 1
         self.conn.commit()
@@ -268,6 +289,17 @@ class Runner:
             path = f"title-48/chapter-{ecfr_mod.CHAPTERS[regulation]}/part-{part}"
             for sec in parsed:
                 url = ecfr_mod.ecfr_section_url(regulation, sec["citation"])
+                # Close any previous open row for this citation first. Without
+                # this, re-ingesting at a newer date leaves the old row with
+                # effective_to NULL and stacks two "current" rows per section.
+                self.conn.execute(
+                    """
+                    UPDATE section SET effective_to = ?
+                    WHERE regulation = ? AND citation = ? AND effective_to IS NULL
+                      AND effective_from <> ?
+                    """,
+                    (on, regulation, sec["citation"], on),
+                )
                 self.conn.execute(
                     """
                     INSERT INTO section (regulation, citation, level, path, heading, text,
@@ -347,8 +379,122 @@ class Runner:
             "clauses_written": clauses_written,
         }
 
+    def phase_historical_text(self, client: SourceClient) -> dict[str, Any]:
+        """Backfill point-in-time text for historical version spans.
+
+        Without this, an ``as_of_date`` query returned the span's date with an
+        EMPTY string for text: worse than a miss, because an agent would report
+        "the clause was empty" and ``diff`` would fabricate line changes by
+        diffing against "". The eCFR versioner supports arbitrary past dates, so
+        we fetch each distinct amendment date once per affected part and fill
+        only the spans that are still empty (which makes the phase resumable).
+
+        Text in force during a span is the text on the span's ``effective_from``
+        date, so fetching at that date is exactly right.
+        """
+        ecfr = ecfr_mod.EcfRClient(client)
+
+        dates = [
+            row["fetch_on"]
+            for row in self.conn.execute(
+                """
+                SELECT DISTINCT COALESCE(issue_date, effective_from) AS fetch_on FROM version
+                WHERE source = 'ecfr' AND (text IS NULL OR text = '')
+                ORDER BY fetch_on
+                """
+            ).fetchall()
+        ]
+        if not dates:
+            return {"skipped": True, "reason": "no historical spans awaiting text"}
+
+        # fetch_on -> [(regulation, clause_id, effective_from), ...]
+        pending_by_date: dict[str, list[tuple[str, str, str]]] = {}
+        for row in self.conn.execute(
+            """
+            SELECT regulation, clause_id, effective_from, issue_date FROM version
+            WHERE source = 'ecfr' AND (text IS NULL OR text = '')
+            """
+        ).fetchall():
+            # Fetch on the date eCFR actually serves this version, which is
+            # issue_date -- the amendment date itself often 404s.
+            fetch_on = row["issue_date"] or row["effective_from"]
+            pending_by_date.setdefault(fetch_on, []).append(
+                (row["regulation"], row["clause_id"], row["effective_from"])
+            )
+
+        dates_requested = 0
+        spans_filled = 0
+
+        for on in dates:
+            pending = pending_by_date.get(on, [])
+            if not pending:
+                continue
+            wanted: dict[tuple[str, str], list[str]] = {}
+            for regulation, clause_id, effective_from in pending:
+                wanted[(regulation, clause_id)] = [effective_from]
+
+            for regulation, part in CLAUSE_PARTS.items():
+                needed = [cid for (reg, cid) in wanted if reg == regulation]
+                if not needed:
+                    continue
+                try:
+                    xml_text = ecfr.section_xml(on, regulation, part=part)
+                except Exception:
+                    # A date eCFR will not serve is left empty rather than
+                    # aborting the whole backfill.
+                    continue
+                dates_requested += 1
+                by_citation = {
+                    s["citation"]: s["text"]
+                    for s in ecfr_mod.parse_section_xml(xml_text, regulation)
+                }
+                for clause_id in needed:
+                    text = by_citation.get(clause_id)
+                    if not text:
+                        continue
+                    effective_from = wanted[(regulation, clause_id)][0]
+                    cur = self.conn.execute(
+                        """
+                        UPDATE version SET text = ?, retrieved_at = ?
+                        WHERE regulation = ? AND clause_id = ? AND effective_from = ?
+                          AND source = 'ecfr' AND (text IS NULL OR text = '')
+                        """,
+                        (text, utcnow(), regulation, clause_id, effective_from),
+                    )
+                    spans_filled += cur.rowcount
+                    wanted.pop((regulation, clause_id), None)
+            self.conn.commit()
+
+        spans_still_missing = self.conn.execute(
+            "SELECT COUNT(*) c FROM version WHERE source='ecfr' AND (text IS NULL OR text='')"
+        ).fetchone()["c"]
+
+        set_meta(self.conn, "historical_text_filled_at", utcnow())
+        return {
+            "dates_pending": len(dates),
+            "dates_requested": dates_requested,
+            "spans_filled": spans_filled,
+            "spans_still_missing": spans_still_missing,
+        }
+
     def phase_matrix(self, client: SourceClient) -> dict[str, Any]:
-        rows, filters = matrix_mod.fetch_matrix(client)
+        # Probe: one request to the baseline page. Only if it changed do we pay
+        # for the ~60 filtered slices.
+        baseline = client.get_text(matrix_mod.MATRIX_URL)
+        probe = hashlib.sha256(baseline.encode("utf-8")).hexdigest()
+        if not self.force and self.store.meta("matrix_probe") == probe:
+            return {"skipped": True, "reason": "smart matrix unchanged since last run"}
+
+        rows, filters = matrix_mod.fetch_matrix(client, baseline_html=baseline)
+        if not rows:
+            # Never wipe the table on an empty parse: acquisition.gov markup
+            # changing must degrade to the existing data, not to an
+            # authoritative-looking empty result set.
+            return {
+                "skipped": True,
+                "reason": "parsed 0 rows; refusing to replace existing matrix data",
+            }
+
         self.conn.execute("DELETE FROM matrix_entry")
         for row in rows:
             self.conn.execute(
@@ -377,6 +523,7 @@ class Runner:
         # Matrix rows carry their own "Sep 2023"-style date; record the fetch
         # date separately so freshness reporting is honest about it.
         set_meta(self.conn, "matrix_effective_date", date.today().isoformat())
+        set_meta(self.conn, "matrix_probe", probe)
         set_meta(self.conn, "matrix_filters", json.dumps([f.label for f in filters]))
         return {
             "rows_written": len(rows),
@@ -385,8 +532,14 @@ class Runner:
         }
 
     def phase_rfo(self, client: SourceClient) -> dict[str, Any]:
-        rfo = rfo_mod.RfoClient(client)
-        parts = rfo.guide()
+        # Probe: one request to the deviation guide. Part pages are ~3 MB each,
+        # so we only walk all 51 when the guide actually changed.
+        guide_html = client.get_text(rfo_mod.GUIDE_URL)
+        probe = hashlib.sha256(guide_html.encode("utf-8")).hexdigest()
+        if not self.force and self.store.meta("rfo_guide_probe") == probe:
+            return {"skipped": True, "reason": "RFO deviation guide unchanged since last run"}
+
+        parts = rfo_mod.parse_guide(guide_html)
 
         parts_written = 0
         clauses_written = 0
@@ -435,9 +588,10 @@ class Runner:
                 )
 
         # Part pages carry the overhauled text; record reservations.
+        part_client = rfo_mod.RfoClient(client)
         for part in parts:
             try:
-                clauses = rfo.part_page(part.part)
+                clauses = part_client.part_page(part.part)
             except Exception:  # a missing page must not abort the whole phase
                 continue
             for clause in clauses:
@@ -452,7 +606,7 @@ class Runner:
                     """
                     INSERT INTO version (regulation, clause_id, effective_from, effective_to,
                                          source, agency, text, source_url, retrieved_at)
-                    VALUES (?, ?, ?, NULL, 'rfo_model_deviation', NULL, ?, ?, ?)
+                    VALUES (?, ?, ?, NULL, 'rfo_model_deviation', '', ?, ?, ?)
                     ON CONFLICT(regulation, clause_id, effective_from, source, agency)
                     DO UPDATE SET text = excluded.text, source_url = excluded.source_url
                     """,
@@ -467,6 +621,7 @@ class Runner:
                 )
 
         set_meta(self.conn, "rfo_guide_retrieved_at", utcnow())
+        set_meta(self.conn, "rfo_guide_probe", probe)
         self.conn.commit()
         return {
             "parts_written": parts_written,
@@ -510,6 +665,24 @@ class Runner:
         return {"attempted": len(rows), "extracted": extracted, "failed": failed}
 
     def phase_federal_register(self, client: SourceClient) -> dict[str, Any]:
+        # Probe: the newest publication date from page 1 (one request). If it
+        # has not moved, the ~10-page pull is skipped.
+        probe_payload = client.get_json(
+            f"{fr_mod.BASE}/documents.json",
+            params=[
+                ("per_page", "1"),
+                ("order", "newest"),
+                ("conditions[agencies][]", fr_mod.FAR_AGENCIES[0]),
+                ("fields[]", "publication_date"),
+            ],
+        )
+        results = probe_payload.get("results") or []
+        newest = results[0].get("publication_date") if results else None
+        if not newest:
+            return {"skipped": True, "reason": "Federal Register returned no documents"}
+        if not self.force and self.store.meta("fr_newest_probe") == newest:
+            return {"skipped": True, "reason": "no new Federal Register documents since last run"}
+
         fr = fr_mod.FederalRegisterClient(client)
         rules = fr.rules_for_agencies()
 
@@ -556,7 +729,13 @@ class Runner:
 
         self.conn.commit()
         set_meta(self.conn, "last_fr_run", utcnow())
-        return {"documents_seen": len(rules), "written": written}
+        set_meta(self.conn, "fr_newest_probe", newest)
+        set_meta(self.conn, "fr_query_capped", "1" if fr.last_query_capped else "0")
+        return {
+            "documents_seen": len(rules),
+            "written": written,
+            "query_capped_by_page_limit": fr.last_query_capped,
+        }
 
     def phase_finalize(self, client: SourceClient) -> dict[str, Any]:
         indexed = rebuild_search_index(self.conn)
@@ -571,6 +750,7 @@ class Runner:
             ("freshness", self.phase_freshness),
             ("versions", self.phase_versions),
             ("clauses", self.phase_clauses),
+            ("historical_text", self.phase_historical_text),
             ("matrix", self.phase_matrix),
             ("rfo", self.phase_rfo),
             ("deviations", self.phase_deviations),

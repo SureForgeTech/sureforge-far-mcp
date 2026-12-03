@@ -161,13 +161,18 @@ def parse_matrix(html: str, contract_type: str | None = None, applicability: str
     return rows
 
 
-def fetch_matrix(client: SourceClient) -> tuple[list[MatrixRow], list[ContractTypeFilter]]:
+def fetch_matrix(
+    client: SourceClient, baseline_html: str | None = None
+) -> tuple[list[MatrixRow], list[ContractTypeFilter]]:
     """Fetch the baseline matrix plus every contract-type slice.
+
+    ``baseline_html`` may be supplied by a caller that already fetched the page
+    for probe purposes, so the baseline is requested exactly once.
 
     Returns the union of all rows. Baseline rows carry contract_type=None;
     filtered rows carry the slice label and its R/A/O applicability.
     """
-    html = client.get_text(MATRIX_URL)
+    html = baseline_html if baseline_html is not None else client.get_text(MATRIX_URL)
     filters = discover_contract_type_filters(html)
     rows = parse_matrix(html)
 

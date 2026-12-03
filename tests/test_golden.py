@@ -105,7 +105,9 @@ def test_golden_clause(regulation: str, clause_id: str) -> None:
         f"{clause_id}: text digest drifted -- the stored regulation text changed"
     )
     for fragment in expected["text_contains"]:
-        assert fragment in text, f"{clause_id}: expected {fragment!r} in text"
+        assert fragment.lower() in text.lower(), (
+            f"{clause_id}: expected {fragment!r} in text"
+        )
 
 
 @pytest.mark.skipif(not HAVE_STORE, reason="local store not built; run far-mcp-ingest")

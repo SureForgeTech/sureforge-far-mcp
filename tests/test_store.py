@@ -35,7 +35,7 @@ def store(tmp_path) -> Store:
         """
         INSERT INTO version (regulation, clause_id, effective_from, effective_to,
                              source, agency, text, source_url, retrieved_at)
-        VALUES ('FAR', '52.204-26', '2019-01-01', '2020-10-26', 'ecfr', NULL,
+        VALUES ('FAR', '52.204-26', '2019-01-01', '2020-10-26', 'ecfr', '',
                 'OLD TEXT version one', ?, '2026-12-01T00:00:00+00:00')
         """,
         (FAR_URL,),
@@ -44,7 +44,7 @@ def store(tmp_path) -> Store:
         """
         INSERT INTO version (regulation, clause_id, effective_from, effective_to,
                              source, agency, text, source_url, retrieved_at)
-        VALUES ('FAR', '52.204-26', '2020-10-26', NULL, 'ecfr', NULL,
+        VALUES ('FAR', '52.204-26', '2020-10-26', NULL, 'ecfr', '',
                 'CURRENT TEXT version two', ?, '2026-12-01T00:00:00+00:00')
         """,
         (FAR_URL,),
@@ -205,3 +205,67 @@ def test_source_freshness_reports_measured_markers(store: Store) -> None:
     assert freshness["ecfr_up_to_date_as_of"] == "2026-12-01"
     assert freshness["ecfr_latest_amendment_date"] == "2026-11-19"
     assert freshness["clauses"] == 1
+
+
+# ----------------------------------------------------------------------
+# list_reps_certs
+# ----------------------------------------------------------------------
+@pytest.fixture()
+def reps_store(tmp_path) -> Store:
+    """A store seeded with the clause titles this tool exists to enumerate."""
+    conn = connect(str(tmp_path / "reps.db"))
+    set_meta(conn, "ecfr_up_to_date_as_of", "2026-12-01")
+    titles = {
+        "52.204-8": "Annual Representations and Certifications",
+        "52.212-3": "Offeror Representations and Certifications—Commercial Products and Commercial Services",
+        "52.219-1": "Small Business Program Representations",
+        "52.204-19": "Incorporation by Reference of Representations and Certifications",
+        "52.219-28": "Postaward Small Business Program Rerepresentation",
+        # Not part of the set: must be excluded.
+        "52.216-1": "Type of Contract",
+    }
+    for cid, title in titles.items():
+        conn.execute(
+            """
+            INSERT INTO clause (regulation, id, title, clause_date, type, prescribed_at,
+                                alternates, source_url, retrieved_at)
+            VALUES ('FAR', ?, ?, 'OCT 2020', 'provision', '4.1202(b)', '[]', ?, '2026-12-01T00:00:00+00:00')
+            """,
+            (cid, title, f"https://www.ecfr.gov/current/title-48/chapter-1/{cid}"),
+        )
+        conn.execute(
+            """
+            INSERT INTO version (regulation, clause_id, effective_from, effective_to,
+                                 source, agency, text, source_url, retrieved_at)
+            VALUES ('FAR', ?, '2020-10-26', NULL, 'ecfr', '', 'body text', ?, '2026-12-01T00:00:00+00:00')
+            """,
+            (cid, f"https://www.ecfr.gov/current/title-48/chapter-1/{cid}"),
+        )
+    conn.commit()
+    return Store(conn)
+
+
+def test_reps_certs_includes_plural_titles(reps_store: Store) -> None:
+    """The named clauses must be present: the singular-only regex dropped them."""
+    ids = {i["id"] for i in reps_store.list_reps_certs()["results"]}
+    for required in ("52.204-8", "52.212-3", "52.219-1", "52.204-19"):
+        assert required in ids, f"list_reps_certs omitted {required}"
+    assert "52.216-1" not in ids, "list_reps_certs included a non-reps clause"
+
+
+def test_reps_certs_labels_summaries_as_not_legal_text(reps_store: Store) -> None:
+    result = reps_store.list_reps_certs()
+    for item in result["results"]:
+        assert item["summary_is_not_legal_text"] is True
+        # No curated summary exists in this fixture: it must be null, never invented.
+        assert item["summary"] is None
+        assert item["summary_kind"] == "none_authored"
+    assert "never regulation text" in result["note"]
+
+
+def test_reps_certs_envelope_is_sourced(reps_store: Store) -> None:
+    from far_mcp.provenance import require_source
+
+    require_source(reps_store.list_reps_certs())
+    for item in reps_store.list_reps_certs()["results"]:
+        require_source({"regulation": item["regulation"], "citation": item["id"], "source": item["source"]})

@@ -19,9 +19,16 @@ CFR_TITLE = 48
 
 
 def cfr_cite(regulation: str, citation: str, year: str | None = None) -> str:
-    """'48 C.F.R. § 52.204-26 (2026)'"""
-    base = f"{CFR_TITLE} C.F.R. § {citation}"
-    return f"{base} ({year})" if year else base
+    """'48 C.F.R. § 52.204-26'.
+
+    ``year`` is accepted but deliberately NOT rendered. Practitioners read a
+    parenthetical year as the CFR *annual edition*, which is published as of
+    January 1 -- so a clause amended 2020-10-26 is not in the 2020 edition, and
+    rendering ``(2020)`` would cite an edition that does not contain it. The
+    date the text was in force is carried separately as ``text_in_force_on``.
+    """
+    del year  # see docstring
+    return f"{CFR_TITLE} C.F.R. § {citation}"
 
 
 def clause_citation(
@@ -59,6 +66,8 @@ def clause_citation(
         "type": kind,
         "prescribed_at": prescribed_at,
         "citations": rendered,
+        # Not an annual-edition year: the date this exact text was in force.
+        "text_in_force_on": effective_date,
         "source": {
             "name": "eCFR" if regulation in ("FAR", "DFARS") else "acquisition.gov",
             "url": source_url,

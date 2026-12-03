@@ -33,19 +33,35 @@ CLAUSES = [
     ("DFARS", "252.204-7008"),
 ]
 
-# Short, stable phrases near the start of each clause, chosen so a failure
-# points at the right place instead of just "digest differs".
+# Short, stable phrases drawn from the clause BODY. Anchors must appear in the
+# stored `text`, which starts at the "As prescribed in ..." line: the clause
+# title lives in eCFR's <HD1> and is stored separately as `title`, so title
+# strings are deliberately not used as anchors here. Each anchor is chosen so a
+# failure points at the right place instead of just "digest differs".
 ANCHORS = {
-    ("FAR", "52.204-26"): ["Covered Telecommunications", "4.2105(c)", "reasonable inquiry"],
-    ("FAR", "52.209-5"): ["Certification Regarding Responsibility Matters", "debarred, suspended"],
-    ("FAR", "52.212-3"): ["Offeror Representations and Certifications", "annual representations"],
-    ("FAR", "52.219-1"): ["Small Business Program Representations"],
-    ("DFARS", "252.204-7012"): ["Safeguarding Covered Defense Information", "204.7304(c)"],
-    ("DFARS", "252.204-7016"): ["Contractor Verification of the Security of Controlled Unclassified"],
-    ("FAR", "52.204-8"): ["Representations and Certifications"],
-    ("FAR", "52.216-1"): ["Type of contract"],
-    ("FAR", "52.222-50"): ["Combating Trafficking in Persons"],
-    ("DFARS", "252.204-7008"): ["Compliance with Safeguarding Covered Defense Information Controls"],
+    ("FAR", "52.204-26"): ["4.2105(c)", "reasonable inquiry", "system for award management"],
+    ("FAR", "52.209-5"): ["9.104-7(a)", "presently debarred, suspended, proposed for debarment"],
+    ("FAR", "52.212-3"): ["12.301(b)(2)", "annual representations and certification"],
+    ("FAR", "52.219-1"): [
+        "19.309(a)(1)",
+        "Economically disadvantaged women-owned small business (EDWOSB)",
+    ],
+    ("DFARS", "252.204-7012"): [
+        "204.7304(c)",
+        "Adequate security means protective measures",
+        "cyber incident",
+    ],
+    ("DFARS", "252.204-7016"): [
+        "204.2105(a)",
+        "covered defense telecommunications equipment or services",
+    ],
+    ("FAR", "52.204-8"): ["4.1202(a)", "representations and certifications"],
+    ("FAR", "52.216-1"): ["16.105", "contemplates award"],
+    ("FAR", "52.222-50"): ["22.1705(a)(1)", "Agent means any individual"],
+    ("DFARS", "252.204-7008"): [
+        "204.7304(a)",
+        "Controlled technical information, covered contractor information system",
+    ],
 }
 
 
@@ -72,7 +88,19 @@ def main() -> None:
             raise SystemExit(f"missing {regulation} {clause_id}; run ingest first")
 
         text = row["text"]
-        anchors = [a for a in ANCHORS.get((regulation, clause_id), []) if a in text]
+        expected_anchors = ANCHORS.get((regulation, clause_id), [])
+        # Match case-insensitively: a clause title is Title Case while the body
+        # repeats the term in running prose ("Covered Telecommunications" vs
+        # "covered telecommunications equipment"). Fail loudly rather than
+        # silently dropping an anchor -- filtering out missing anchors would
+        # let a regeneration re-bless a parse regression without complaint.
+        lowered = text.lower()
+        missing = [a for a in expected_anchors if a.lower() not in lowered]
+        if missing:
+            raise SystemExit(
+                f"{regulation} {clause_id}: expected anchor(s) not present in text: {missing}"
+            )
+        anchors = list(expected_anchors)
         entries.append(
             {
                 "regulation": regulation,

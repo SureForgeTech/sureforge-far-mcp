@@ -19,11 +19,22 @@ sourced answer is enforced in code rather than requested in a prompt.
 | `get_clause(id, as_of_date?, include_deviations?, regulation?)` | Clause text as of a date, plus RFO/agency deviation text when asked |
 | `search(query, regulation?, part?, as_of_date?, limit?)` | Keyword search over clause and section text |
 | `get_section(citation, regulation?)` | Full section by cite, e.g. `9.104-1` |
-| `list_reps_certs(regulation?)` | The FAR 52.204-8 / 52.212-3 representations set, with curated summaries |
+| `list_reps_certs(regulation?)` | The FAR 52.204-8 / 52.212-3 representations set; `summary` is null until a reviewer authors one |
 | `applicable_clauses(contract_type, value?, commercial?, agency?)` | Applicability by contract type from the official Smart Matrix |
 | `diff(id, from_date, to_date, regulation?)` | Change between two dates, including FAR vs RFO deviation text |
 | `whats_new(since_date)` | Federal Register rules, eCFR amendments, RFO part updates |
 | `cite(id, regulation?)` | Formatted citation with URL and effective date |
+
+### Plain-English summaries
+
+`list_reps_certs` may return a plain-English summary and a note on what an answer commits you
+to. These are **curated by human review**, stored in the `summary` table, and never written by
+the ingest job. Until a reviewer authors one the tool returns `summary: null` with
+`summary_kind: "none_authored"` — it does not synthesise prose, because a plausible-sounding
+summary of a representation is exactly the kind of text that must not be invented.
+
+Every non-null summary is labelled `summary_kind: "plain_english_summary"` and
+`summary_is_not_legal_text: true`, so a consumer cannot mistake it for regulation text.
 
 ## Setup
 
@@ -47,10 +58,13 @@ first (about 2–4 minutes, then a few minutes for agency deviation PDFs):
 .venv/bin/python -m far_mcp.ingest.runner --force          # ignore checkpoints
 ```
 
-Phases run in order — `freshness, versions, clauses, matrix, rfo, deviations, federal_register,
-finalize` — and each checkpoints into `ingest_run`, so an interrupted run resumes where it
-stopped instead of re-fetching. The store lands at `data/far-mcp.db` (gitignored: it is derived
-data).
+Phases run in order — `freshness, versions, clauses, historical_text, matrix, rfo, deviations,
+federal_register, finalize` — and each checkpoints into `ingest_run`, so an interrupted run
+resumes where it stopped instead of re-fetching. The store lands at `data/far-mcp.db`
+(gitignored: it is derived data).
+
+Querying an empty store raises rather than returning empty, authoritative-looking answers:
+far-mcp answers from the store, never from memory or the network.
 
 ### MCP config for Claude
 
@@ -94,8 +108,21 @@ them through `source_freshness()`:
 `as_of_date` queries past `ecfr_up_to_date_as_of` are **rejected** rather than answered with
 newer text, so a historical question can never be silently answered with today's regulation.
 
-Refresh daily with the same command; it is cheap because only changed phases re-run. The
-Federal Register slice records `last_fr_run` for `whats_new`.
+Refresh daily with the same command. It stays cheap because each phase **probes the source
+first** and only does the expensive work when the probe shows a change:
+
+- `freshness` always runs — one request to `titles.json`. It is the probe that tells the
+  downstream phases whether eCFR moved; keying it on its own stored marker would freeze the
+  whole refresh.
+- `matrix`, `rfo` and `federal_register` hash one cheap response (baseline Smart Matrix page,
+  RFO deviation guide, newest Federal Register document) and skip their full pull when it is
+  unchanged.
+- `versions`, `clauses`, `historical_text` and `finalize` re-run only when the eCFR coverage
+  marker advances.
+- `historical_text` fills any version span still missing point-in-time text, so `as_of_date`
+  returns the wording actually in force rather than an empty string.
+
+The Federal Register slice records `last_fr_run` for `whats_new`.
 
 ### Sources
 
@@ -131,6 +158,16 @@ These are properties of the official sources, not TODOs to work around:
 9. **FAR Case numbers are not a first-class Federal Register field.** They are parsed from
    `docket_ids`; `conditions[docket_id]` is a loose substring and is deliberately not used as a
    filter (it returns unrelated filings).
+10. **46 of 2,741 version spans have no source text.** eCFR's versions feed lists an identifier
+    for a date on which its `full` endpoint serves no content — `52.224-3` is listed from
+    2017-01-01 but does not appear in Part 52 at that date. `get_clause` **refuses** these with
+    an explanatory error rather than returning an empty string, because "the clause was empty"
+    is a false statement an agent would repeat. Counted as `spans_without_source_text` in
+    `source_freshness()`.
+11. **Point-in-time fetches use `issue_date`, not the amendment date.** eCFR's `full` endpoint
+    404s on some amendment dates — `252.203-7001` is amended 2016-12-22 but only served from
+    2017-01-01 — so historical text is fetched on `issue_date`, the first date the source
+    actually serves that version. This differs from `effective_from` for 1,093 of 2,741 spans.
 
 RFO reserves clauses that are live in the current FAR — `52.204-26`, `52.212-3` and `52.204-8`
 are `[Reserved]` under RFO. `diff` returns both texts and says which is which; that difference

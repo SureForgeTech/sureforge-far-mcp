@@ -21,7 +21,16 @@ from .provenance import utcnow
 
 # A clause title that marks it as part of the representations & certifications
 # set (FAR 52.204-8 / 52.212-3 family).
-_REPS_CERTS_RE = re.compile(r"\b(representation|certification|certify|certifies)\b", re.I)
+#
+# The plurals are load-bearing: without `representations?`/`certifications?`
+# the regex fails to match "Annual Representations and Certifications"
+# (52.204-8), "Offeror Representations and Certifications" (52.212-3) and
+# "Small Business Program Representations" (52.219-1) -- i.e. it omitted the
+# exact clauses this tool exists to enumerate.
+_REPS_CERTS_RE = re.compile(
+    r"\b(representations?|certifications?|rerepresentations?|certify|certifies|certified|certificate)\b",
+    re.I,
+)
 
 
 def _today() -> str:
@@ -75,6 +84,23 @@ class Store:
         row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else None
 
+    def assert_ingested(self) -> None:
+        """Refuse to answer from an empty or un-ingested store.
+
+        Without this, every freshness fallback degenerates to "today's date",
+        so an empty store would report today as the source's coverage date and
+        return authoritative-looking empty results. Failing loudly is the only
+        honest option.
+        """
+        if self.meta("ecfr_up_to_date_as_of"):
+            return
+        clauses = self.conn.execute("SELECT COUNT(*) c FROM clause").fetchone()["c"]
+        if not clauses:
+            raise ValueError(
+                "the local store is empty; run `python -m far_mcp.ingest.runner` before "
+                "querying (far-mcp answers from the store, never from memory or the network)"
+            )
+
     def source_freshness(self) -> dict[str, Any]:
         return {
             "ecfr_up_to_date_as_of": self.meta("ecfr_up_to_date_as_of"),
@@ -87,6 +113,11 @@ class Store:
             "rules": self.conn.execute("SELECT COUNT(*) c FROM rule").fetchone()["c"],
             "rfo_parts": self.conn.execute("SELECT COUNT(*) c FROM rfo_part").fetchone()["c"],
             "agency_deviations": self.conn.execute("SELECT COUNT(*) c FROM agency_deviation").fetchone()["c"],
+            # Spans the source lists but serves no text for; get_clause refuses
+            # these rather than returning an empty string.
+            "spans_without_source_text": self.conn.execute(
+                "SELECT COUNT(*) c FROM version WHERE source='ecfr' AND (text IS NULL OR text='')"
+            ).fetchone()["c"],
         }
 
     # ------------------------------------------------------------------
@@ -155,6 +186,20 @@ class Store:
             raise KeyError(
                 f"{regulation} {clause_id} has no version in force"
                 + (f" on {as_of}" if as_of else "")
+            )
+
+        # A span can exist in the versions feed while eCFR serves no text for
+        # it (46 of 2,741: the identifier is listed but the section is absent
+        # from that date's part -- e.g. 52.224-3 did not exist at 2017-01-01).
+        # Returning "" would tell an agent the clause was empty, which is
+        # false; refusing is the only honest option.
+        if span is not None and not (span["text"] or "").strip():
+            window = f"{span['effective_from']}..{span['effective_to'] or 'current'}"
+            raise ValueError(
+                f"{regulation} {clause_id}: eCFR serves no text for the version in force "
+                f"on {'the requested date' if as_of else 'the current date'} "
+                f"(span {window}). The source has no content for that date, so this "
+                f"query cannot be answered rather than answered with empty text."
             )
 
         effective_date = (span or {}).get("effective_from") or as_of or self.meta("ecfr_up_to_date_as_of")
@@ -268,13 +313,26 @@ class Store:
         # cannot inject FTS operators (a bare '*' or 'NEAR' would error).
         match = '"' + query.strip().replace('"', '""') + '"'
 
+        # Date semantics:
+        #   as_of given -> the span in force on that date (range predicate)
+        #   as_of null  -> only spans still in force (effective_to IS NULL)
+        # The hit is stamped with the span's OWN effective_from, never with the
+        # caller's as_of: stamping requested-date onto text fetched from a
+        # different date would attribute wording to a date it never had.
         sql = """
             SELECT f.doc_key, f.regulation, f.citation, f.heading, f.text,
+                   f.effective_from, f.effective_to,
                    bm25(search_fts) AS rank
             FROM search_fts f
             WHERE search_fts MATCH ?
         """
         params: list[Any] = [match]
+
+        if as_of:
+            sql += " AND f.effective_from <= ? AND (f.effective_to IS NULL OR f.effective_to > ?)"
+            params.extend([as_of, as_of])
+        else:
+            sql += " AND f.effective_to IS NULL"
 
         if regulation:
             sql += " AND f.regulation = ?"
@@ -314,7 +372,9 @@ class Store:
                 hits[:] = [h for h in hits if (h["regulation"], h["citation"]) != key]
             seen.add(key)
 
-            effective = self._effective_date_for(row["doc_key"], as_of)
+            # The span's own date is the only defensible stamp. Fall back to the
+            # coverage marker only when the index row somehow lacks one.
+            effective = row["effective_from"] or self.meta("ecfr_up_to_date_as_of") or retrieved[:10]
             hits.append(
                 {
                     "regulation": row["regulation"],
@@ -342,21 +402,16 @@ class Store:
             "source": {
                 "name": "eCFR",
                 "url": "https://www.ecfr.gov/search",
-                "effective_date": self.meta("ecfr_up_to_date_as_of") or retrieved[:10],
+                # For a point-in-time query the envelope's date is the date
+                # asked about, not today's coverage marker.
+                "effective_date": as_of or self.meta("ecfr_up_to_date_as_of") or retrieved[:10],
                 "retrieved_at": retrieved,
-                "note": "Keyword index over the local store; vector search is not enabled.",
+                "note": (
+                    "Keyword index over the local store; vector search is not enabled. "
+                    "Each hit carries the date of the span it was matched against."
+                ),
             },
         }
-
-    def _effective_date_for(self, doc_key: str, as_of: str | None) -> str:
-        if as_of:
-            return as_of
-        if doc_key.startswith("clause:"):
-            _, regulation, clause_id = doc_key.split(":", 2)
-            span = self._active_clause_text(regulation, clause_id, None)
-            if span:
-                return span["effective_from"]
-        return self.meta("ecfr_up_to_date_as_of") or utcnow()[:10]
 
     @staticmethod
     def _url_for(regulation: str, citation: str) -> str:
@@ -487,7 +542,8 @@ class Store:
             "results": items,
             "source": {
                 "name": "eCFR",
-                "url": "https://www.ecfr.gov/current/title-48/chapter-1/part-52",
+                "url": f"https://www.ecfr.gov/current/title-48/chapter-{1 if regulation == 'FAR' else 2}/part-"
+                + ("52" if regulation == "FAR" else "252"),
                 "effective_date": self.meta("ecfr_up_to_date_as_of") or retrieved[:10],
                 "retrieved_at": retrieved,
             },
@@ -531,6 +587,25 @@ class Store:
                 """,
                 (contract_type,),
             ).fetchall()
+
+        if not rows:
+            # Distinguish "unknown contract type" from "nothing applies".
+            # Returning an empty, fully-sourced result for a typo would look
+            # exactly like a real answer.
+            import json as _json
+
+            known: list[str] = []
+            raw = self.meta("matrix_filters")
+            if raw:
+                try:
+                    known = _json.loads(raw)
+                except (ValueError, TypeError):
+                    known = []
+            if known:
+                raise ValueError(
+                    f"unknown contract_type {contract_type!r}; the Smart Matrix publishes "
+                    f"these labels: {', '.join(known)}"
+                )
 
         retrieved = utcnow()
         applicability_note = {
@@ -791,6 +866,11 @@ class Store:
         agency_deviations = {
             "total_filings": len(dev_rows),
             "with_extracted_text": sum(1 for r in dev_rows if r["extracted_text"]),
+            "filtered_by_since_date": False,
+            "filtered_by_since_date_reason": (
+                "Agencies publish no filing date for a deviation, so this is an index of "
+                "all known filings rather than a delta since the requested date."
+            ),
             "parts": {
                 part: {
                     "agencies": agencies,
@@ -808,6 +888,7 @@ class Store:
         }
 
         last_ingest = self.meta("last_ingest_at")
+        fr_capped = self.meta("fr_query_capped") == "1"
         return {
             "since_date": since,
             "counts": {
@@ -816,6 +897,13 @@ class Store:
                 "rfo_part_updates": len(rfo_items),
                 "agency_deviation_filings": len(dev_rows),
             },
+            "federal_register_rules_truncated": fr_capped,
+            "federal_register_rules_truncated_reason": (
+                "The Federal Register pull hit its page limit; the store holds the most "
+                "recent documents only, not every document since since_date."
+            )
+            if fr_capped
+            else None,
             "federal_register_rules": rule_items,
             "ecfr_clause_amendments": amended_items,
             "rfo_part_updates": rfo_items,

@@ -13,7 +13,8 @@
       "text_sha256": "095545bc2f6088171ae10afaa8b0e4d69217bebb1e1474314ed97fac3439dde2",
       "text_contains": [
         "4.2105(c)",
-        "reasonable inquiry"
+        "reasonable inquiry",
+        "system for award management"
       ]
     },
     {
@@ -27,7 +28,8 @@
       "text_length": 5661,
       "text_sha256": "9f2fb4cd7a5ceed2c9a99d4ae8d9e132a5e8a7b6537cc18d79bb7dbe1c11fc63",
       "text_contains": [
-        "debarred, suspended"
+        "9.104-7(a)",
+        "presently debarred, suspended, proposed for debarment"
       ]
     },
     {
@@ -41,8 +43,8 @@
       "text_length": 46820,
       "text_sha256": "03a3476707a12c9a98caaf192e46efbaee186978f501c48ee84b8d81e1c10c5a",
       "text_contains": [
-        "Offeror Representations and Certifications",
-        "annual representations"
+        "12.301(b)(2)",
+        "annual representations and certification"
       ]
     },
     {
@@ -55,7 +57,10 @@
       "source_url": "https://www.ecfr.gov/current/title-48/chapter-1/52.219-1",
       "text_length": 13035,
       "text_sha256": "61fa10af4f7d705f29a3b7a12bcd9c92f8b2292218124583e925837596b5ac27",
-      "text_contains": []
+      "text_contains": [
+        "19.309(a)(1)",
+        "Economically disadvantaged women-owned small business (EDWOSB)"
+      ]
     },
     {
       "regulation": "DFARS",
@@ -68,7 +73,9 @@
       "text_length": 15807,
       "text_sha256": "5b54152e489a8450c8553e91a71334e9b5bf90cbd2409d099d17ba2c354161e2",
       "text_contains": [
-        "204.7304(c)"
+        "204.7304(c)",
+        "Adequate security means protective measures",
+        "cyber incident"
       ]
     },
     {
@@ -81,7 +88,10 @@
       "source_url": "https://www.ecfr.gov/current/title-48/chapter-2/252.204-7016",
       "text_length": 838,
       "text_sha256": "b93ed8df46d6e34efd97a9c4ec2c84a779815c00b8d51b8f76e6628a2fed6978",
-      "text_contains": []
+      "text_contains": [
+        "204.2105(a)",
+        "covered defense telecommunications equipment or services"
+      ]
     },
     {
       "regulation": "FAR",
@@ -93,7 +103,10 @@
       "source_url": "https://www.ecfr.gov/current/title-48/chapter-1/52.204-8",
       "text_length": 10761,
       "text_sha256": "18028448d1b237d4caeba72a092f56748a1f4ffe12aba8cb1330b7a5c1fd7ecb",
-      "text_contains": []
+      "text_contains": [
+        "4.1202(a)",
+        "representations and certifications"
+      ]
     },
     {
       "regulation": "FAR",
@@ -105,7 +118,10 @@
       "source_url": "https://www.ecfr.gov/current/title-48/chapter-1/52.216-1",
       "text_length": 213,
       "text_sha256": "593da96bff7f061f8f68395c3dd7e3ea4ed61196ead3eb499112854db9e15cfb",
-      "text_contains": []
+      "text_contains": [
+        "16.105",
+        "contemplates award"
+      ]
     },
     {
       "regulation": "FAR",
@@ -117,7 +133,10 @@
       "source_url": "https://www.ecfr.gov/current/title-48/chapter-1/52.222-50",
       "text_length": 20466,
       "text_sha256": "f1eededbd3e5926b22696f23248aca2fb92e99e6f15b2b7bfdc385f890878acb",
-      "text_contains": []
+      "text_contains": [
+        "22.1705(a)(1)",
+        "Agent means any individual"
+      ]
     },
     {
       "regulation": "DFARS",
@@ -129,7 +148,10 @@
       "source_url": "https://www.ecfr.gov/current/title-48/chapter-2/252.204-7008",
       "text_length": 2103,
       "text_sha256": "12ea198b793676171f61c8b83b5b670e98585b47359907501be279fb505d4931",
-      "text_contains": []
+      "text_contains": [
+        "204.7304(a)",
+        "Controlled technical information, covered contractor information system"
+      ]
     }
   ]
 }

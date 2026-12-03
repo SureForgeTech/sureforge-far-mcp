@@ -128,6 +128,10 @@ def _rule_from(doc: dict) -> Rule:
 class FederalRegisterClient:
     def __init__(self, client: SourceClient) -> None:
         self._c = client
+        # Set by _paged: True when the page limit stopped us before the source's
+        # total_pages, so callers can disclose that the set is partial rather
+        # than presenting a capped result as complete.
+        self.last_query_capped = False
 
     def rules_for_agencies(self, since: str | None = None, agencies: tuple[str, ...] = FAR_AGENCIES) -> list[Rule]:
         """All FAR/DFARS rule documents from the issuing agencies."""
@@ -153,6 +157,7 @@ class FederalRegisterClient:
     def _paged(self, params: list[tuple[str, str]], pages: int = 10) -> list[Rule]:
         rules: list[Rule] = []
         page = 1
+        self.last_query_capped = False
         while page <= pages:
             query: list[tuple[str, str]] = [
                 ("per_page", "100"),
@@ -166,9 +171,13 @@ class FederalRegisterClient:
             if not results:
                 break
             rules.extend(_rule_from(doc) for doc in results)
-            if page >= int(data.get("total_pages") or 1):
+            total_pages = int(data.get("total_pages") or 1)
+            if page >= total_pages:
                 break
             page += 1
+        else:
+            # Exhausted the page budget without reaching the source's last page.
+            self.last_query_capped = True
         return rules
 
 

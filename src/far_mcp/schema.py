@@ -56,12 +56,21 @@ CREATE TABLE IF NOT EXISTS version (
     effective_from  TEXT NOT NULL,
     effective_to    TEXT,
     source          TEXT NOT NULL CHECK (source IN ('ecfr','rfo_model_deviation','agency_deviation')),
-    agency          TEXT,                      -- NULL unless source='agency_deviation'
+    -- NOT NULL DEFAULT '' rather than NULL: SQLite treats NULLs as distinct in
+    -- a unique index, so a NULL agency would make the PRIMARY KEY below never
+    -- match and every re-ingest would insert duplicate spans instead of
+    -- updating them. '' is the sentinel for "not an agency deviation".
+    agency          TEXT NOT NULL DEFAULT '',
+    -- First date on which eCFR actually SERVES this version's text. It is not
+    -- always effective_from: eCFR's point-in-time endpoint 404s on the
+    -- amendment date (e.g. 252.203-7001 is amended 2016-12-22 but only served
+    -- from 2017-01-01). Point-in-time fetches must use this.
+    issue_date      TEXT,
     text            TEXT NOT NULL,
     source_url      TEXT NOT NULL,
     retrieved_at    TEXT NOT NULL,
     PRIMARY KEY (regulation, clause_id, effective_from, source, agency),
-    CHECK (source <> 'agency_deviation' OR agency IS NOT NULL),
+    CHECK (source <> 'agency_deviation' OR agency <> ''),
     CHECK (effective_to IS NULL OR effective_to > effective_from)
 );
 CREATE INDEX IF NOT EXISTS version_by_clause ON version (regulation, clause_id, effective_from);
@@ -210,9 +219,14 @@ CREATE TABLE IF NOT EXISTS ingest_run (
 CREATE INDEX IF NOT EXISTS ingest_run_by_kind ON ingest_run (kind, status);
 
 -- ---------------------------------------------------------------------
--- search_fts: hybrid keyword index. Built wholesale at the end of an
--- ingest run (a few thousand rows), which keeps it trivially consistent
--- with the base tables. Vector search is a later, optional extension.
+-- search_fts: hybrid keyword index. Rebuilt wholesale at the end of an
+-- ingest run, which keeps it trivially consistent with the base tables.
+--
+-- effective_from / effective_to are stored (UNINDEXED) so a search with
+-- as_of_date can select the span actually in force on that date and stamp the
+-- hit with THAT date. Indexing only current text while stamping the caller's
+-- requested date would attribute today's wording to a date it never had.
+-- Vector search is a later, optional extension.
 -- ---------------------------------------------------------------------
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     doc_key UNINDEXED,
@@ -220,6 +234,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     citation,
     heading,
     text,
+    kind UNINDEXED,
+    effective_from UNINDEXED,
+    effective_to UNINDEXED,
     tokenize = 'porter unicode61'
 );
 """
@@ -235,7 +252,21 @@ def connect(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent migrations for stores created by earlier builds.
+
+    Only additive column additions live here: the store is derived data, so a
+    breaking change may instead be resolved by re-running ingest, but a cheap
+    ALTER keeps an existing checkout usable without a 25-minute rebuild.
+    """
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(version)")}
+    if "issue_date" not in cols:
+        conn.execute("ALTER TABLE version ADD COLUMN issue_date TEXT")
+        conn.commit()
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
@@ -256,18 +287,23 @@ def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
 def rebuild_search_index(conn: sqlite3.Connection) -> int:
     """Rebuild search_fts from clause versions and sections.
 
-    Returns the number of documents indexed. Called once per ingest run so
-    the index can never drift from the base tables.
+    Every eCFR clause span that has text is indexed -- not just the current
+    one -- so a historical ``as_of_date`` search can both filter to the span in
+    force and stamp the hit with that span's real effective date. Spans with
+    no text are skipped rather than indexed empty.
+
+    Returns the number of documents indexed.
     """
     conn.execute("DELETE FROM search_fts")
     count = 0
 
     rows = conn.execute(
         """
-        SELECT v.regulation, v.clause_id, v.text, c.title, c.clause_date
+        SELECT v.regulation, v.clause_id, v.text, v.effective_from, v.effective_to,
+               c.title, c.clause_date
         FROM version v
         LEFT JOIN clause c ON c.regulation = v.regulation AND c.id = v.clause_id
-        WHERE v.effective_to IS NULL AND v.source = 'ecfr'
+        WHERE v.source = 'ecfr' AND v.text IS NOT NULL AND v.text <> ''
         """
     ).fetchall()
     for r in rows:
@@ -275,18 +311,46 @@ def rebuild_search_index(conn: sqlite3.Connection) -> int:
         if r["clause_date"]:
             heading += f" ({r['clause_date']})"
         conn.execute(
-            "INSERT INTO search_fts (doc_key, regulation, citation, heading, text) VALUES (?,?,?,?,?)",
-            (f"clause:{r['regulation']}:{r['clause_id']}", r["regulation"], r["clause_id"], heading, r["text"]),
+            """
+            INSERT INTO search_fts (doc_key, regulation, citation, heading, text, kind,
+                                    effective_from, effective_to)
+            VALUES (?,?,?,?,?,'clause',?,?)
+            """,
+            (
+                f"clause:{r['regulation']}:{r['clause_id']}:{r['effective_from']}",
+                r["regulation"],
+                r["clause_id"],
+                heading,
+                r["text"],
+                r["effective_from"],
+                r["effective_to"],
+            ),
         )
         count += 1
 
     rows = conn.execute(
-        "SELECT regulation, citation, heading, text FROM section WHERE effective_to IS NULL"
+        """
+        SELECT regulation, citation, heading, text, effective_from, effective_to
+        FROM section
+        WHERE text IS NOT NULL AND text <> ''
+        """
     ).fetchall()
     for r in rows:
         conn.execute(
-            "INSERT INTO search_fts (doc_key, regulation, citation, heading, text) VALUES (?,?,?,?,?)",
-            (f"section:{r['regulation']}:{r['citation']}", r["regulation"], r["citation"], r["heading"], r["text"]),
+            """
+            INSERT INTO search_fts (doc_key, regulation, citation, heading, text, kind,
+                                    effective_from, effective_to)
+            VALUES (?,?,?,?,?,'section',?,?)
+            """,
+            (
+                f"section:{r['regulation']}:{r['citation']}:{r['effective_from'] or ''}",
+                r["regulation"],
+                r["citation"],
+                r["heading"],
+                r["text"],
+                r["effective_from"],
+                r["effective_to"],
+            ),
         )
         count += 1
 
