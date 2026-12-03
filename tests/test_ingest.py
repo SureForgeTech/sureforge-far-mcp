@@ -141,6 +141,84 @@ def test_probe_phase_is_not_gated_even_with_a_matching_recorded_key(tmp_path) ->
     )
 
 
+def test_empty_pdf_extraction_does_not_retry_forever(tmp_path) -> None:
+    """An attempted extraction must clear the pending predicate.
+
+    The pending predicate keys on `extraction_attempted`, not on whether text
+    came back. Keying it on `extracted_text IS NULL OR ''` meant an image-only
+    PDF (which legitimately yields "") stayed pending forever, so every refresh
+    re-downloaded it while reporting it as progress.
+    """
+    from far_mcp.provenance import utcnow
+    from far_mcp.schema import connect
+
+    conn = connect(str(tmp_path / "dev.db"))
+
+    def insert(agency, text, attempted):
+        conn.execute(
+            """
+            INSERT INTO agency_deviation (agency, agency_code, part, regulation, pdf_url,
+                                          extracted_text, extraction_attempted, retrieved_at)
+            VALUES (?, ?, ?, 'FAR', ?, ?, ?, ?)
+            """,
+            (agency, agency[:2].upper(), "9", "https://example.gov/x.pdf", text, attempted, utcnow()),
+        )
+
+    insert("Never Attempted", "", 0)   # never attempted -> pending
+    insert("Image Only", "", 1)        # attempted, image-only -> NOT pending
+    insert("Has Text", "some text", 1) # succeeded -> NOT pending
+    conn.commit()
+
+    pending = conn.execute(
+        "SELECT COUNT(*) c FROM agency_deviation WHERE extraction_attempted = 0"
+    ).fetchone()["c"]
+    assert pending == 1, "only the never-attempted row should still be pending"
+
+    # A row that produced no text must not be counted as having text.
+    with_text = conn.execute(
+        "SELECT COUNT(*) c FROM agency_deviation WHERE extracted_text IS NOT NULL AND extracted_text <> ''"
+    ).fetchone()["c"]
+    assert with_text == 1
+
+
+def test_migration_marks_existing_populated_rows_as_attempted(tmp_path) -> None:
+    """Stores built before the column existed must not re-download everything."""
+    import sqlite3
+
+    from far_mcp.schema import connect
+
+    path = tmp_path / "legacy.db"
+    raw = sqlite3.connect(path)
+    raw.execute(
+        """
+        CREATE TABLE agency_deviation (
+            agency TEXT NOT NULL, agency_code TEXT, part TEXT NOT NULL,
+            regulation TEXT NOT NULL DEFAULT 'FAR', pdf_url TEXT NOT NULL,
+            extracted_text TEXT, retrieved_at TEXT NOT NULL,
+            PRIMARY KEY (regulation, agency, part)
+        )
+        """
+    )
+    raw.execute(
+        "INSERT INTO agency_deviation (agency, part, pdf_url, extracted_text, retrieved_at) "
+        "VALUES ('A', '1', 'https://x/p.pdf', 'already have text', '2026-01-01T00:00:00+00:00')"
+    )
+    raw.execute(
+        "INSERT INTO agency_deviation (agency, part, pdf_url, extracted_text, retrieved_at) "
+        "VALUES ('B', '1', 'https://x/q.pdf', NULL, '2026-01-01T00:00:00+00:00')"
+    )
+    raw.commit()
+    raw.close()
+
+    conn = connect(str(path))  # runs the additive migration
+    rows = {
+        r["agency"]: r["extraction_attempted"]
+        for r in conn.execute("SELECT agency, extraction_attempted FROM agency_deviation")
+    }
+    assert rows["A"] == 1, "a row that already has text must be marked attempted"
+    assert rows["B"] == 0, "a row with no text and no attempt must stay pending"
+
+
 def test_marker_keyed_phases_skip_only_when_the_marker_is_recorded(tmp_path) -> None:
     runner = Runner(str(tmp_path / "keys.db"), force=False, pause=0.0)
     # Nothing recorded yet -> must not claim to be done.

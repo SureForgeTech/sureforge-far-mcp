@@ -26,7 +26,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from ..http import SourceClient
+from ..http import FetchError, SourceClient
 from ..provenance import utcnow
 from ..schema import connect, rebuild_search_index, set_meta
 from ..store import Store
@@ -644,40 +644,80 @@ class Runner:
         rows = self.conn.execute(
             """
             SELECT agency, agency_code, part, pdf_url FROM agency_deviation
-            WHERE extracted_text IS NULL OR extracted_text = ''
+            WHERE extraction_attempted = 0
             ORDER BY part, agency
             """
         ).fetchall()
 
         extracted = 0
-        failed = 0
+        no_text = 0
+        failed_permanent = 0
+        failed_transient = 0
+
         if not rows:
             # Nothing pending: report as skipped so a no-op refresh reads as one
             # rather than as work performed.
-            return {"skipped": True, "reason": "no deviation PDFs awaiting extraction",
-                    "attempted": 0, "extracted": 0, "failed": 0}
+            return {
+                "skipped": True,
+                "reason": "no deviation PDFs awaiting extraction",
+                "attempted": 0,
+                "extracted": 0,
+                "no_text": 0,
+                "failed": 0,
+            }
+
         for row in rows:
             try:
                 result = deviations_mod.fetch_deviation(
                     client, row["agency"], row["part"], row["pdf_url"]
                 )
-            except Exception:
-                failed += 1
+            except FetchError as exc:
+                # A 4xx is a dead link: retrying every run forever buys nothing,
+                # so mark it attempted and report it. 5xx and transport errors
+                # stay pending for the next refresh.
+                if "HTTP 4" in str(exc):
+                    failed_permanent += 1
+                    self.conn.execute(
+                        """
+                        UPDATE agency_deviation SET extraction_attempted = 1, retrieved_at = ?
+                        WHERE regulation = 'FAR' AND agency = ? AND part = ?
+                        """,
+                        (utcnow(), row["agency"], row["part"]),
+                    )
+                else:
+                    failed_transient += 1
                 continue
+            except Exception:
+                failed_transient += 1
+                continue
+
+            # Mark attempted unconditionally: an image-only PDF yields "" and
+            # must not be re-downloaded on every refresh while being reported
+            # as progress.
             self.conn.execute(
                 """
                 UPDATE agency_deviation
-                SET extracted_text = ?, retrieved_at = ?
+                SET extracted_text = ?, extraction_attempted = 1, retrieved_at = ?
                 WHERE regulation = 'FAR' AND agency = ? AND part = ?
                 """,
                 (result.text, utcnow(), row["agency"], row["part"]),
             )
-            extracted += 1
-            if extracted % 25 == 0:
+            if result.text.strip():
+                extracted += 1
+            else:
+                no_text += 1
+            if (extracted + no_text) % 25 == 0:
                 self.conn.commit()
 
         self.conn.commit()
-        return {"attempted": len(rows), "extracted": extracted, "failed": failed}
+        return {
+            "attempted": len(rows),
+            "extracted": extracted,
+            "no_text": no_text,
+            "failed": failed_permanent + failed_transient,
+            "failed_permanent_4xx": failed_permanent,
+            "failed_transient": failed_transient,
+        }
 
     def phase_federal_register(self, client: SourceClient) -> dict[str, Any]:
         # Probe: the newest publication date from page 1 (one request). If it

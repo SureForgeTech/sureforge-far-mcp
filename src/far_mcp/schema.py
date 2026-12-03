@@ -171,6 +171,12 @@ CREATE TABLE IF NOT EXISTS agency_deviation (
     regulation     TEXT NOT NULL DEFAULT 'FAR',
     pdf_url        TEXT NOT NULL,
     extracted_text TEXT,
+    -- 1 once an extraction has been ATTEMPTED, including when the PDF yielded
+    -- no text (image-only) or the link 404s. Without this the pending
+    -- predicate (`extracted_text IS NULL OR ''`) never clears, so every
+    -- refresh re-downloads the same dead or image-only PDFs forever while
+    -- reporting them as progress.
+    extraction_attempted INTEGER NOT NULL DEFAULT 0,
     retrieved_at   TEXT NOT NULL,
     PRIMARY KEY (regulation, agency, part)
 );
@@ -266,6 +272,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(version)")}
     if "issue_date" not in cols:
         conn.execute("ALTER TABLE version ADD COLUMN issue_date TEXT")
+        conn.commit()
+
+    dev_cols = {row["name"] for row in conn.execute("PRAGMA table_info(agency_deviation)")}
+    if "extraction_attempted" not in dev_cols:
+        conn.execute(
+            "ALTER TABLE agency_deviation ADD COLUMN extraction_attempted INTEGER NOT NULL DEFAULT 0"
+        )
+        # Rows that already hold text are, self-evidently, already attempted.
+        conn.execute(
+            "UPDATE agency_deviation SET extraction_attempted = 1 "
+            "WHERE extracted_text IS NOT NULL AND extracted_text <> ''"
+        )
         conn.commit()
 
 
