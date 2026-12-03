@@ -77,6 +77,13 @@ PHASES = (
 # short-circuit via _already_done: they re-run when the eCFR marker advances.
 ALWAYS_RUN = frozenset({"freshness", "matrix", "rfo", "deviations", "federal_register"})
 
+# How many times a deviation PDF may fail transiently before the row is given
+# up on. Bounded so a systematic soft-200 episode cannot pin the whole batch in
+# pending forever, and so a single transient failure does not silently and
+# irrecoverably abandon the row (the pending predicate keys on
+# extraction_attempted, and --force does not bypass it).
+MAX_EXTRACTION_ATTEMPTS = 3
+
 
 class Runner:
     def __init__(self, db_path: str, force: bool = False, pause: float = 0.15) -> None:
@@ -581,20 +588,11 @@ class Runner:
             parts_written += 1
 
             for agency, pdf in part.deviations:
-                self.conn.execute(
-                    """
-                    INSERT INTO agency_deviation (agency, agency_code, part, regulation,
-                                                  pdf_url, retrieved_at)
-                    VALUES (?, ?, ?, 'FAR', ?, ?)
-                    ON CONFLICT(regulation, agency, part) DO UPDATE SET pdf_url = excluded.pdf_url
-                    """,
-                    (
-                        deviations_mod.normalise_agency(agency),
-                        deviations_mod.agency_code(agency),
-                        part.part,
-                        pdf,
-                        utcnow(),
-                    ),
+                self._record_agency_deviation(
+                    agency=deviations_mod.normalise_agency(agency),
+                    agency_code=deviations_mod.agency_code(agency),
+                    part=part.part,
+                    pdf_url=pdf,
                 )
 
         # Part pages carry the overhauled text; record reservations.
@@ -643,7 +641,7 @@ class Runner:
     def phase_deviations(self, client: SourceClient) -> dict[str, Any]:
         rows = self.conn.execute(
             """
-            SELECT agency, agency_code, part, pdf_url FROM agency_deviation
+            SELECT regulation, agency, agency_code, part, pdf_url FROM agency_deviation
             WHERE extraction_attempted = 0
             ORDER BY part, agency
             """
@@ -681,30 +679,26 @@ class Runner:
                 # "HTTP 4" swept up 429 (rate-limited, retryable) and would
                 # permanently abandon those rows during a rate-limit storm.
                 if exc.is_permanent_client_error:
+                    self._mark_attempted(row)
                     failed_permanent += 1
-                    self.conn.execute(
-                        """
-                        UPDATE agency_deviation SET extraction_attempted = 1, retrieved_at = ?
-                        WHERE regulation = 'FAR' AND agency = ? AND part = ?
-                        """,
-                        (utcnow(), row["agency"], row["part"]),
-                    )
                 else:
+                    self._record_transient_failure(row)
                     failed_transient += 1
                 continue
+            except deviations_mod.NonPdfPayload:
+                # 200 with an interstitial/empty body: the document never
+                # arrived, so keep retrying -- but only a bounded number of
+                # times, or a systematic soft-200 episode would pin the whole
+                # batch in pending forever.
+                self._record_transient_failure(row)
+                failed_transient += 1
+                continue
             except Exception:
-                # A 200 response that is not a parseable PDF (an HTML error
-                # page served with 200, an empty body) will not heal either:
-                # we already received the bytes. Mark attempted so it is not
-                # re-downloaded every refresh.
+                # A genuine parse failure on bytes that ARE a PDF (or a code
+                # bug). Bounded retry, same as above: the first failure must
+                # not silently and irrecoverably abandon the row.
+                self._record_transient_failure(row)
                 failed_unparseable += 1
-                self.conn.execute(
-                    """
-                    UPDATE agency_deviation SET extraction_attempted = 1, retrieved_at = ?
-                    WHERE regulation = 'FAR' AND agency = ? AND part = ?
-                    """,
-                    (utcnow(), row["agency"], row["part"]),
-                )
                 continue
 
             # Mark attempted unconditionally: an image-only PDF yields "" and
@@ -713,10 +707,11 @@ class Runner:
             self.conn.execute(
                 """
                 UPDATE agency_deviation
-                SET extracted_text = ?, extraction_attempted = 1, retrieved_at = ?
-                WHERE regulation = 'FAR' AND agency = ? AND part = ?
+                SET extracted_text = ?, extraction_attempted = 1, extraction_attempts = 0,
+                    retrieved_at = ?
+                WHERE regulation = ? AND agency = ? AND part = ?
                 """,
-                (result.text, utcnow(), row["agency"], row["part"]),
+                (result.text, utcnow(), row["regulation"], row["agency"], row["part"]),
             )
             if result.text.strip():
                 extracted += 1
@@ -735,6 +730,69 @@ class Runner:
             "failed_transient": failed_transient,
             "failed_unparseable": failed_unparseable,
         }
+
+    def _record_agency_deviation(
+        self, *, agency: str, agency_code: str | None, part: str, pdf_url: str
+    ) -> None:
+        """Upsert an agency deviation filing.
+
+        A changed ``pdf_url`` is a NEW document, so the attempt bookkeeping is
+        reset. Without that, a row that 404'd at an old path would stay
+        ``extraction_attempted = 1`` forever and the agency's deviation at the
+        corrected URL would never be fetched.
+        """
+        self.conn.execute(
+            """
+            INSERT INTO agency_deviation (agency, agency_code, part, regulation,
+                                          pdf_url, retrieved_at)
+            VALUES (?, ?, ?, 'FAR', ?, ?)
+            ON CONFLICT(regulation, agency, part) DO UPDATE SET
+                pdf_url = excluded.pdf_url,
+                extraction_attempted = CASE
+                    WHEN agency_deviation.pdf_url <> excluded.pdf_url THEN 0
+                    ELSE agency_deviation.extraction_attempted END,
+                extraction_attempts = CASE
+                    WHEN agency_deviation.pdf_url <> excluded.pdf_url THEN 0
+                    ELSE agency_deviation.extraction_attempts END
+            """,
+            (agency, agency_code, part, pdf_url, utcnow()),
+        )
+
+    def _mark_attempted(self, row: Any) -> None:
+        """Give up on a row whose failure cannot heal (a dead link)."""
+        self.conn.execute(
+            """
+            UPDATE agency_deviation SET extraction_attempted = 1, retrieved_at = ?
+            WHERE regulation = ? AND agency = ? AND part = ?
+            """,
+            (utcnow(), row["regulation"], row["agency"], row["part"]),
+        )
+
+    def _record_transient_failure(self, row: Any) -> None:
+        """Count a retryable failure; give up only at the attempt limit.
+
+        Without a bound this would retry forever; with an immediate
+        ``attempted = 1`` it would silently and irrecoverably abandon a row on
+        its first transient failure. `--force` does not bypass the pending
+        predicate, so a premature mark is unrecoverable in-product.
+        """
+        self.conn.execute(
+            """
+            UPDATE agency_deviation
+            SET extraction_attempts = extraction_attempts + 1, retrieved_at = ?
+            WHERE regulation = ? AND agency = ? AND part = ?
+            """,
+            (utcnow(), row["regulation"], row["agency"], row["part"]),
+        )
+        attempts = self.conn.execute(
+            """
+            SELECT extraction_attempts AS n FROM agency_deviation
+            WHERE regulation = ? AND agency = ? AND part = ?
+            """,
+            (row["regulation"], row["agency"], row["part"]),
+        ).fetchone()["n"]
+        if attempts is not None and attempts >= MAX_EXTRACTION_ATTEMPTS:
+            self._mark_attempted(row)
 
     def phase_federal_register(self, client: SourceClient) -> dict[str, Any]:
         # Probe: the newest publication date from page 1 (one request). If it
