@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from far_mcp.http import FetchError
 from far_mcp.ingest.deviations import NonPdfPayload, extract_pdf_text
 from far_mcp.ingest.runner import MAX_EXTRACTION_ATTEMPTS, Runner
 from far_mcp.provenance import utcnow
@@ -121,11 +122,17 @@ def test_real_pdf_is_recognised_by_magic_bytes() -> None:
 # Result shape parity (round-4 P2: skipped omitted keys -> KeyError)
 # ----------------------------------------------------------------------
 def test_skipped_deviation_result_matches_completed_shape(tmp_path) -> None:
+    """Both paths must emit the same counters.
+
+    A counter added to only one path makes ``ingest_run.detail`` a KeyError
+    waiting to happen for anything reading it -- the defect class an earlier
+    round fixed, so it is pinned on BOTH paths here.
+    """
     runner = _runner(tmp_path)  # empty store -> nothing pending
     skipped = runner.phase_deviations(client=None)
-
     assert skipped["skipped"] is True
-    expected = {
+
+    counters = {
         "attempted",
         "extracted",
         "no_text",
@@ -133,8 +140,25 @@ def test_skipped_deviation_result_matches_completed_shape(tmp_path) -> None:
         "failed_permanent_4xx",
         "failed_transient",
         "failed_unparseable",
+        "recovered_by_force",
     }
-    assert expected <= set(skipped), f"skipped shape missing {expected - set(skipped)}"
+    assert counters <= set(skipped), f"skipped path missing {counters - set(skipped)}"
+
+    # Now drive a COMPLETED run: one pending row that fails transiently.
+    _pending_row(runner, agency="Shape Check")
+    client = _StubClient(FetchError("... -> HTTP 503", status_code=503))
+    completed = runner.phase_deviations(client=client)
+    assert completed.get("skipped") is not True, "expected the completed path"
+
+    assert set(completed) == counters, (
+        "completed path counters drifted: "
+        f"missing={counters - set(completed)} extra={set(completed) - counters}"
+    )
+    assert set(skipped) - {"skipped", "reason"} == set(completed), (
+        "skipped and completed paths disagree: "
+        f"only-skipped={set(skipped) - {'skipped', 'reason'} - set(completed)} "
+        f"only-completed={set(completed) - set(skipped)}"
+    )
 
 
 # ----------------------------------------------------------------------

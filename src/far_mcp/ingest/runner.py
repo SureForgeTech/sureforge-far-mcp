@@ -647,19 +647,24 @@ class Runner:
             """
         ).fetchall()
 
-        # Recovery lever: rows that exhausted their bounded retries are excluded
-        # by the predicate above, so without this an operator had no in-product
-        # way back after a rate-limit storm or a CDN outage healed. --force
-        # re-opens only rows that gave up WITHOUT obtaining text; rows holding
-        # real extracted text stay put.
+        # Recovery lever: rows that exhausted their bounded retries, or hit a
+        # dead link, are excluded by the predicate above, so without this an
+        # operator had no in-product way back after a rate-limit storm or a CDN
+        # outage healed.
+        #
+        # `extracted_text IS NULL` (not `IS NULL OR = ''`) is deliberate: a
+        # successful image-only extraction writes the empty STRING, while a
+        # failure leaves NULL. Using `OR = ''` would re-download every
+        # image-only PDF -- and re-request every known-dead link that had been
+        # marked -- on every --force run, undoing the earlier "stop retrying
+        # PDFs that yield no text" fix.
         recovered = 0
         if self.force:
             recovered = self.conn.execute(
                 """
                 UPDATE agency_deviation
                 SET extraction_attempted = 0, extraction_attempts = 0, retrieved_at = ?
-                WHERE extraction_attempted = 1
-                  AND (extracted_text IS NULL OR extracted_text = '')
+                WHERE extraction_attempted = 1 AND extracted_text IS NULL
                 """,
                 (utcnow(),),
             ).rowcount
