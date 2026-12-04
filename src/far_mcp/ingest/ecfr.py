@@ -27,7 +27,6 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import date
 
 from ..http import SourceClient
 
@@ -74,13 +73,6 @@ class VersionSpan:
     part: str | None
     type: str
     removed: bool
-
-
-def regulation_for_chapter(chapter: str | None) -> str | None:
-    for name, num in CHAPTERS.items():
-        if chapter == num:
-            return name
-    return None
 
 
 def parts_for_chapter(structure: dict, chapter: str) -> list[str]:
@@ -320,19 +312,11 @@ def _alternate_sort_key(value: str) -> tuple[int, int | str]:
     return (1, value)
 
 
-def current_clause_url(regulation: str, citation: str) -> str:
-    """Canonical acquisition.gov citation URL (verified 200 for /far/52.204-26)."""
-    chapter = CHAPTERS[regulation]
-    return f"https://www.ecfr.gov/current/title-48/chapter-{chapter}/subject-group-ECFR{''}/{citation}"
-
-
 def ecfr_section_url(regulation: str, citation: str) -> str:
+    """Canonical citation URL for a section.
+
+    The single source of truth for eCFR links: ``store`` builds its search-hit
+    URLs from here rather than from a second copy of this format string, so the
+    two can never drift apart.
+    """
     return f"https://www.ecfr.gov/current/title-{TITLE}/chapter-{CHAPTERS[regulation]}/{citation}"
-
-
-def as_of_is_available(on: str, up_to_date_as_of: str) -> bool:
-    """Guard against silently answering for a date past the source's coverage."""
-    try:
-        return date.fromisoformat(on) <= date.fromisoformat(up_to_date_as_of)
-    except ValueError:
-        return False
