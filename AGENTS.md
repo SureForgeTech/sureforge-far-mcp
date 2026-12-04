@@ -82,4 +82,27 @@ Applies to new work after a repository adopts this baseline; do not retroactivel
 
 ## Repository-specific
 
-Validation: name the command here once the project has one. Changelog: name the rule here.
+Language: Python 3.12 (chosen over TypeScript because the workload is dominated by ingest --
+Drupal HTML parsing, agency deviation PDF extraction, eCFR XML, and FTS5 in stdlib `sqlite3`).
+
+Validation: `python -m pytest` (offline unit tests) and `python -m pytest -m network` (live
+government endpoints; opt-in). Both must pass before a change request opens. Network tests
+hit ecfr.gov, acquisition.gov and federalregister.gov and are excluded from the default run
+so CI and local runs stay deterministic.
+
+Ingest: `python -m far_mcp.ingest.runner` (see `--phase`, `--force`). Phases checkpoint into
+`ingest_run` and resume; `--force` re-runs them. The store at `data/far-mcp.db` is gitignored
+-- it is derived data, never committed.
+
+Changelog: this repository does not keep a changelog file; release notes belong in the pull
+request description. Do not add a CHANGELOG.md.
+
+Data rules that are not negotiable:
+- Official sources only: eCFR, acquisition.gov, federalregister.gov, govinfo.gov. Never SAM.gov.
+- Never store entity registration answers or any CUI: only published regulation text.
+- Every tool result carries `source.url` and `source.effective_date`; `far_mcp.provenance`
+  raises rather than returning an unsourced result. Keep that invariant and its tests.
+- Dollar thresholds are not published by any official source; `applicable_clauses` reports
+  `value` as unapplied rather than inventing numbers. Do not "helpfully" add thresholds.
+- Plain-English summaries are curated in the `summary` table by human review only. Ingest
+  never writes there, and a missing summary returns null rather than synthesised prose.
