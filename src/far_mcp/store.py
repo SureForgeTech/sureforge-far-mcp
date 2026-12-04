@@ -14,9 +14,10 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import date, datetime, timezone
+from datetime import date
 from typing import Any
 
+from .ingest.ecfr import ecfr_section_url
 from .provenance import utcnow
 
 # A clause title that marks it as part of the representations & certifications
@@ -31,10 +32,6 @@ _REPS_CERTS_RE = re.compile(
     r"\b(representations?|certifications?|rerepresentations?|certify|certifies|certified|certificate)\b",
     re.I,
 )
-
-
-def _today() -> str:
-    return date.today().isoformat()
 
 
 def _snippet(text: str, query: str, width: int = 240) -> str:
@@ -384,7 +381,7 @@ class Store:
                     "snippet": _snippet(row["text"], query),
                     "source": {
                         "name": "eCFR",
-                        "url": self._url_for(row["regulation"], citation),
+                        "url": ecfr_section_url(row["regulation"], citation),
                         "effective_date": effective,
                         "retrieved_at": retrieved,
                         **({"as_of_date": as_of} if as_of else {}),
@@ -412,11 +409,6 @@ class Store:
                 ),
             },
         }
-
-    @staticmethod
-    def _url_for(regulation: str, citation: str) -> str:
-        chapter = "1" if regulation == "FAR" else "2"
-        return f"https://www.ecfr.gov/current/title-48/chapter-{chapter}/{citation}"
 
     # ------------------------------------------------------------------
     # get_section
@@ -568,25 +560,17 @@ class Store:
         columns and no threshold data). The result says so explicitly rather
         than pretending to have filtered on it.
         """
+        # One case-insensitive lookup. The earlier form ran an exact-match
+        # query first with a length-guarded .upper() and only fell back to a
+        # case-insensitive one; the fallback subsumed it entirely.
         rows = self.conn.execute(
             """
             SELECT * FROM matrix_entry
-            WHERE contract_type = ? AND applicability IS NOT NULL
+            WHERE upper(contract_type) = upper(?) AND applicability IS NOT NULL
             ORDER BY clause_id, alternate
             """,
-            (contract_type.upper() if len(contract_type) <= 8 else contract_type,),
+            (contract_type,),
         ).fetchall()
-
-        if not rows:
-            # Retry case-insensitively against the stored label.
-            rows = self.conn.execute(
-                """
-                SELECT * FROM matrix_entry
-                WHERE upper(contract_type) = upper(?) AND applicability IS NOT NULL
-                ORDER BY clause_id, alternate
-                """,
-                (contract_type,),
-            ).fetchall()
 
         if not rows:
             # Distinguish "unknown contract type" from "nothing applies".
@@ -594,13 +578,11 @@ class Store:
             # exactly like a real answer. This must also fire when the matrix
             # has never been ingested, or a store without matrix data would
             # silently return count: 0 for any input.
-            import json as _json
-
             known: list[str] = []
             raw = self.meta("matrix_filters")
             if raw:
                 try:
-                    known = _json.loads(raw)
+                    known = json.loads(raw)
                 except (ValueError, TypeError):
                     known = []
             if known:

@@ -19,10 +19,6 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-# Every version span must name where it came from. `agency_deviation` is the
-# only source that may carry a non-NULL agency.
-SOURCES = ("ecfr", "rfo_model_deviation", "agency_deviation")
-
 SCHEMA = """
 -- ---------------------------------------------------------------------
 -- clause: the current identity of a clause (id, title, date, prescription)
@@ -303,11 +299,6 @@ def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
         """,
         (key, value),
     )
-
-
-def get_meta(conn: sqlite3.Connection, key: str) -> str | None:
-    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-    return row["value"] if row else None
 
 
 def rebuild_search_index(conn: sqlite3.Connection) -> int:
