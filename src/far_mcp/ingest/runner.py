@@ -654,10 +654,13 @@ class Runner:
         #
         # `extracted_text IS NULL` (not `IS NULL OR = ''`) is deliberate: a
         # successful image-only extraction writes the empty STRING, while a
-        # failure leaves NULL. Using `OR = ''` would re-download every
-        # image-only PDF -- and re-request every known-dead link that had been
-        # marked -- on every --force run, undoing the earlier "stop retrying
-        # PDFs that yield no text" fix.
+        # failure leaves NULL. Adding `OR = ''` would additionally re-download
+        # every image-only PDF on each --force run, undoing the earlier "stop
+        # retrying PDFs that yield no text" fix. The two predicates differ ONLY
+        # on image-only rows: dead links are NULL, so they are re-requested
+        # either way -- which is intended, since a dead link may since have been
+        # corrected and --force is the operator explicitly asking to retry
+        # failures.
         recovered = 0
         if self.force:
             recovered = self.conn.execute(

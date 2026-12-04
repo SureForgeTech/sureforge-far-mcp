@@ -237,6 +237,44 @@ def test_changed_pdf_url_clears_stale_extracted_text(tmp_path) -> None:
     assert row["extraction_attempted"] == 0
 
 
+def test_force_leaves_image_only_successes_alone(tmp_path) -> None:
+    """A completed image-only extraction must NOT be re-downloaded by --force.
+
+    This is the regression lock for the force predicate: the two states look
+    alike only if you conflate "" with NULL. A successful image-only
+    extraction writes the empty STRING; a failure leaves NULL. Restoring
+    `OR extracted_text = ''` would silently re-download all 13 image-only PDFs
+    on every --force run, undoing the earlier "stop retrying PDFs that yield no
+    text" fix.
+    """
+    runner = _runner(tmp_path)
+    _insert_pending(runner, agency="Image Only", url="https://x/img.pdf")
+    _insert_pending(runner, agency="Dead Link", url="https://x/dead.pdf")
+    runner.conn.execute(
+        "UPDATE agency_deviation SET extracted_text = '', extraction_attempted = 1, "
+        "extraction_attempts = 0 WHERE agency = 'Image Only'"
+    )
+    runner.conn.execute(
+        "UPDATE agency_deviation SET extracted_text = NULL, extraction_attempted = 1, "
+        "extraction_attempts = 3 WHERE agency = 'Dead Link'"
+    )
+    runner.conn.commit()
+
+    runner.force = True
+    result = runner.phase_deviations(client=None)
+    runner.force = False
+
+    assert result["recovered_by_force"] == 1, "only the NULL-text failure may be re-opened"
+    rows = {
+        r["agency"]: (r["extraction_attempted"], r["extracted_text"])
+        for r in runner.conn.execute(
+            "SELECT agency, extraction_attempted, extracted_text FROM agency_deviation"
+        )
+    }
+    assert rows["Image Only"][0] == 1, "an image-only success must stay put"
+    assert rows["Dead Link"][0] == 0, "a failure must be re-opened for --force"
+
+
 def test_force_recovers_rows_that_exhausted_their_retries(tmp_path) -> None:
     """--force must be a real recovery lever, not a no-op.
 
