@@ -245,11 +245,10 @@ def parse_part_page(html: str, part: str, regulation: str = "FAR") -> list[RfoCl
 
 
 class RfoClient:
+    """Fetches RFO pages; the parsing lives in ``parse_guide``/``parse_part_page``."""
+
     def __init__(self, client: SourceClient) -> None:
         self._c = client
-
-    def guide(self) -> list[RfoPart]:
-        return parse_guide(self._c.get_text(GUIDE_URL))
 
     def part_page(self, part: str, regulation: str = "FAR") -> list[RfoClause]:
         html = self._c.get_text(PART_URL_TEMPLATE.format(part=part))

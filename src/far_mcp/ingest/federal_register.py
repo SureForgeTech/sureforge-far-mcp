@@ -21,7 +21,6 @@ own we need: Federal Register hands us the link.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 
@@ -140,20 +139,6 @@ class FederalRegisterClient:
             params.append(("conditions[publication_date][gte]", since))
         return self._paged(params)
 
-    def search_far_case(self, case: str, regulation: str = "FAR") -> list[Rule]:
-        """Exact FAR-case lookup.
-
-        Uses conditions[term] (precise) rather than conditions[docket_id]
-        (substring: returned 18 unrelated SEC filings for '2026-011').
-        """
-        phrase = f"{regulation} Case {case}"
-        params: list[tuple[str, str]] = [
-            ("conditions[term]", f'"{phrase}"'),
-        ]
-        rules = self._paged(params, pages=3)
-        # Confirm client-side: term search can match prose that is not this case.
-        return [r for r in rules if r.far_case == case and (r.case_regulation or "FAR") == regulation]
-
     def _paged(self, params: list[tuple[str, str]], pages: int = 10) -> list[Rule]:
         rules: list[Rule] = []
         page = 1
@@ -180,23 +165,3 @@ class FederalRegisterClient:
             self.last_query_capped = True
         return rules
 
-
-def to_json(rule: Rule) -> str:
-    return json.dumps(
-        {
-            "document_number": rule.document_number,
-            "far_case": rule.far_case,
-            "title": rule.title,
-            "type": rule.type,
-            "publication_date": rule.publication_date,
-            "effective_on": rule.effective_on,
-            "citation": rule.citation,
-            "docket_ids": rule.docket_ids,
-            "regulation_id_number": rule.regulation_id_number,
-            "cfr_parts": rule.cfr_parts,
-            "pdf_url": rule.pdf_url,
-            "raw_text_url": rule.raw_text_url,
-            "html_url": rule.html_url,
-        },
-        indent=2,
-    )

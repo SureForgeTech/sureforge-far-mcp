@@ -48,10 +48,6 @@ def clause_citation(
     if clause_date:
         heading = f"{heading} ({clause_date})" if heading else f"({clause_date})"
 
-    parts = [f"{regulation} {clause_id}"]
-    if heading:
-        parts.append(heading)
-
     rendered = {
         "cfr": cfr_cite(regulation, clause_id, year),
         "short": f"{regulation} {clause_id}",
@@ -75,36 +71,3 @@ def clause_citation(
         },
     }
 
-
-def rule_citation(
-    *,
-    far_case: str | None,
-    title: str,
-    citation: str | None,
-    publication_date: str,
-    document_type: str,
-    html_url: str | None,
-    pdf_url: str | None,
-) -> dict[str, Any]:
-    """Citation for a Federal Register rule (whats_new / diff context)."""
-    rendered = {
-        "short": citation or publication_date,
-        "full": f"{citation}, {publication_date}" if citation else f"{publication_date}",
-    }
-    if far_case:
-        rendered["case"] = f"FAR Case {far_case}"
-
-    url = html_url or pdf_url
-    return {
-        "far_case": far_case,
-        "title": title,
-        "type": document_type,
-        "publication_date": publication_date,
-        "citations": rendered,
-        "source": {
-            "name": "Federal Register",
-            "url": url or "",
-            "effective_date": publication_date,
-            **({"pdf_url": pdf_url} if pdf_url else {}),
-        },
-    }
